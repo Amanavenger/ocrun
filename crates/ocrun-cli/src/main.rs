@@ -98,11 +98,24 @@ fn execute(cli: Cli) -> Result<(), String> {
             std::process::exit(usage.exit_code());
         }
         Commands::Models {
+            provider,
             all,
+            free,
             refresh,
             json,
             action,
-        } => models_command(&base, &config, all, refresh, json, action),
+        } => models_command(
+            &base,
+            &config,
+            ModelsOptions {
+                provider,
+                all,
+                free,
+                refresh,
+                as_json: json,
+                action,
+            },
+        ),
         Commands::Bench {
             models,
             all_free,

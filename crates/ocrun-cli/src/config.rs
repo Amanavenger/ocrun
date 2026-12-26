@@ -151,7 +151,8 @@ pub(crate) fn ensure_dirs(base: &Path) -> Result<(), String> {
     set_private_dir(base);
     Ok(())
 }
-pub(crate) fn engine_env(cmd: &mut Command, base: &Path) {
+pub(crate) fn engine_env(cmd: &mut Command, base: &Path) -> Result<(), String> {
+    ensure_isolated_service_port(base)?;
     cmd.env("XDG_CONFIG_HOME", engine_dir(base, "config"));
     cmd.env("XDG_DATA_HOME", engine_dir(base, "data"));
     cmd.env("XDG_STATE_HOME", engine_dir(base, "state"));
@@ -164,6 +165,7 @@ pub(crate) fn engine_env(cmd: &mut Command, base: &Path) {
     ] {
         cmd.env_remove(key);
     }
+    Ok(())
 }
 pub(crate) fn tor_control_port(socks_port: u16) -> u16 {
     match socks_port {

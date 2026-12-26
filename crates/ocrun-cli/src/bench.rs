@@ -78,8 +78,13 @@ pub(crate) fn bench_command(
     let selected = match models {
         Some(models) => parse_requested_models(&models)?,
         None => {
-            let mut catalog =
-                catalog_models(base, false, route.proxy.as_deref(), route.live_session)?;
+            let mut catalog = catalog_models(
+                base,
+                "opencode",
+                false,
+                route.proxy.as_deref(),
+                route.live_session,
+            )?;
             catalog.retain(|model| model.is_enabled() && model.is_free());
             catalog.sort_by(|left, right| left.id.cmp(&right.id));
             catalog.dedup_by(|left, right| left.id == right.id);
@@ -187,7 +192,7 @@ fn bench_model(
             .current_dir(&workdir)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        engine_env(&mut command, profile);
+        engine_env(&mut command, profile)?;
         set_proxy_env(&mut command, proxy.clone());
 
         let started = Instant::now();

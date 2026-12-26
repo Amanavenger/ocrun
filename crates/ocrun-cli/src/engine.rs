@@ -20,6 +20,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+pub(crate) const SYSTEM_OPENCODE_SERVICE_PORT: u16 = 49374;
+
 pub(crate) fn is_isolated_engine_comm(comm: &str) -> bool {
     Path::new(comm.trim())
         .file_name()
@@ -31,9 +33,35 @@ pub(crate) fn is_isolated_engine_comm(comm: &str) -> bool {
         })
 }
 
-pub(crate) fn isolated_service_pid(path: &Path) -> Option<i32> {
+fn isolated_service_config_path(base: &Path) -> PathBuf {
+    engine_dir(base, "config").join("opencode/service.json")
+}
+
+fn isolated_service_state_dir(base: &Path) -> PathBuf {
+    engine_dir(base, "state").join("opencode")
+}
+
+fn read_json_file(path: &Path) -> Option<Value> {
     let bytes = fs::read(path).ok()?;
-    let service: Value = serde_json::from_slice(&bytes).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn service_record_port(path: &Path) -> Option<u16> {
+    let service = read_json_file(path)?;
+    let url = service.get("url")?.as_str()?;
+    let authority = url
+        .strip_prefix("http://127.0.0.1:")
+        .or_else(|| url.strip_prefix("http://localhost:"))?;
+    authority
+        .split('/')
+        .next()?
+        .parse::<u16>()
+        .ok()
+        .filter(|port| *port != 0)
+}
+
+pub(crate) fn isolated_service_pid(path: &Path) -> Option<i32> {
+    let service = read_json_file(path)?;
     service
         .get("pid")
         .and_then(|value| value.as_i64().or_else(|| value.as_str()?.parse().ok()))
@@ -47,9 +75,151 @@ pub(crate) fn remove_service_file_for_pid(path: &Path, pid: i32) {
     }
 }
 
+pub(crate) fn isolated_service_stop_target(
+    pid: i32,
+    port: u16,
+    comm: &str,
+    owns_listener: bool,
+) -> Option<i32> {
+    (port != SYSTEM_OPENCODE_SERVICE_PORT && owns_listener && is_isolated_engine_comm(comm))
+        .then_some(pid)
+}
+
+fn pid_listens_on_loopback_port(pid: i32, port: u16) -> bool {
+    let pid_arg = pid.to_string();
+    let port_arg = format!("-iTCP:{port}");
+    Command::new("lsof")
+        .args([
+            "-nP",
+            "-a",
+            "-p",
+            pid_arg.as_str(),
+            port_arg.as_str(),
+            "-sTCP:LISTEN",
+            "-t",
+        ])
+        .output()
+        .ok()
+        .is_some_and(|output| {
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .any(|line| line.trim().parse::<i32>() == Ok(pid))
+        })
+}
+
+fn isolated_service_owns_port(base: &Path, port: u16) -> bool {
+    if port == SYSTEM_OPENCODE_SERVICE_PORT {
+        return false;
+    }
+    ["service.json", "service-local.json"].iter().any(|name| {
+        let path = isolated_service_state_dir(base).join(name);
+        let Some(pid) = isolated_service_pid(&path) else {
+            return false;
+        };
+        service_record_port(&path) == Some(port)
+            && process_name(&pid.to_string()).is_some_and(|comm| is_isolated_engine_comm(&comm))
+            && pid_listens_on_loopback_port(pid, port)
+    })
+}
+
+fn loopback_port_is_bound(port: u16) -> bool {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err()
+}
+
+fn free_isolated_service_port() -> Result<u16, String> {
+    for _ in 0..64 {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|error| {
+            format!("could not allocate an isolated OpenCode service port: {error}")
+        })?;
+        let port = listener
+            .local_addr()
+            .map_err(|error| {
+                format!("could not inspect an isolated OpenCode service port: {error}")
+            })?
+            .port();
+        drop(listener);
+        if port != SYSTEM_OPENCODE_SERVICE_PORT {
+            return Ok(port);
+        }
+    }
+    Err("could not allocate a non-default OpenCode service port".into())
+}
+
+pub(crate) fn ensure_isolated_service_port(base: &Path) -> Result<u16, String> {
+    let path = isolated_service_config_path(base);
+    let parent = path
+        .parent()
+        .ok_or("isolated OpenCode service config has no parent")?;
+    fs::create_dir_all(parent)
+        .map_err(|error| format!("could not create isolated OpenCode config directory: {error}"))?;
+    set_private_dir(parent);
+
+    let mut config = match read_json_file(&path) {
+        Some(config) => config,
+        None if !path.exists() => json!({}),
+        None => return Err("isolated OpenCode service config is invalid JSON".into()),
+    };
+    let saved_port = config
+        .get("port")
+        .and_then(|value| value.as_u64().or_else(|| value.as_str()?.parse().ok()))
+        .and_then(|port| u16::try_from(port).ok())
+        .filter(|port| *port != 0);
+
+    for name in ["service.json", "service-local.json"] {
+        let state_path = isolated_service_state_dir(base).join(name);
+        let Some(record_port) = service_record_port(&state_path) else {
+            continue;
+        };
+        let Some(pid) = isolated_service_pid(&state_path) else {
+            let _ = fs::remove_file(state_path);
+            continue;
+        };
+        if record_port == SYSTEM_OPENCODE_SERVICE_PORT {
+            let _ = fs::remove_file(state_path);
+        } else if isolated_service_owns_port(base, record_port) {
+            if saved_port != Some(record_port) {
+                stop_isolated_engine(base);
+            }
+        } else {
+            remove_service_file_for_pid(&state_path, pid);
+        }
+    }
+
+    if let Some(port) = saved_port
+        && port != SYSTEM_OPENCODE_SERVICE_PORT
+        && (!loopback_port_is_bound(port) || isolated_service_owns_port(base, port))
+    {
+        return Ok(port);
+    }
+
+    let port = free_isolated_service_port()?;
+    let object = config
+        .as_object_mut()
+        .ok_or("isolated OpenCode service config must be a JSON object")?;
+    object.insert("port".into(), json!(port));
+    atomic_write(
+        &path,
+        serde_json::to_vec_pretty(&config).map_err(|error| error.to_string())?,
+    )?;
+
+    let state_dir = isolated_service_state_dir(base);
+    for name in ["service.json", "service-local.json"] {
+        let state_path = state_dir.join(name);
+        if service_record_port(&state_path).is_some_and(|recorded_port| recorded_port != port) {
+            if let Some(pid) = isolated_service_pid(&state_path) {
+                remove_service_file_for_pid(&state_path, pid);
+            } else {
+                let _ = fs::remove_file(state_path);
+            }
+        }
+    }
+    Ok(port)
+}
+
 #[cfg(unix)]
 pub(crate) fn stop_isolated_engine(base: &Path) {
-    let state_dir = engine_dir(base, "state").join("opencode");
+    let state_dir = isolated_service_state_dir(base);
     for service_path in [
         state_dir.join("service.json"),
         state_dir.join("service-local.json"),
@@ -57,13 +227,19 @@ pub(crate) fn stop_isolated_engine(base: &Path) {
         let Some(pid) = isolated_service_pid(&service_path) else {
             continue;
         };
+        let Some(port) = service_record_port(&service_path) else {
+            remove_service_file_for_pid(&service_path, pid);
+            continue;
+        };
         let pid_text = pid.to_string();
-        let is_engine_process =
-            || process_name(&pid_text).is_some_and(|comm| is_isolated_engine_comm(&comm));
-        if !is_engine_process() {
+        let comm = process_name(&pid_text).unwrap_or_default();
+        let owns_listener = pid_listens_on_loopback_port(pid, port);
+        if isolated_service_stop_target(pid, port, &comm, owns_listener).is_none() {
             remove_service_file_for_pid(&service_path, pid);
             continue;
         }
+        let is_engine_process =
+            || process_name(&pid_text).is_some_and(|name| is_isolated_engine_comm(&name));
         unsafe {
             libc::kill(pid, libc::SIGTERM);
         }
@@ -329,7 +505,7 @@ pub(crate) fn run(base: &Path, config: &Config, direct: bool, args: RunArgs) -> 
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
-    engine_env(&mut cmd, base);
+    engine_env(&mut cmd, base)?;
     set_proxy_env(&mut cmd, local_proxy(gateway.as_ref()));
     let status = match cmd.spawn() {
         Ok(mut child) => {

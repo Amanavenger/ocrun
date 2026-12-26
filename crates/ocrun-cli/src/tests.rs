@@ -15,20 +15,61 @@ fn models_and_bench_cli_options_parse() {
     assert!(matches!(
         models.command,
         Some(Commands::Models {
+            provider,
             all: true,
+            free: false,
             refresh: true,
             json: true,
             action: None,
-        })
+        }) if provider == "opencode"
     ));
 
     let keep = Cli::try_parse_from(["ocrun", "models", "keep", "one", "two"]).unwrap();
     assert!(matches!(
         keep.command,
         Some(Commands::Models {
+            provider,
             action: Some(ModelsAction::Keep { model_ids }),
             ..
-        }) if model_ids == ["one", "two"]
+        }) if provider == "opencode" && model_ids == ["one", "two"]
+    ));
+
+    let provider_flag = Cli::try_parse_from([
+        "ocrun",
+        "models",
+        "--provider",
+        "kilo",
+        "keep",
+        "kilo/model-a",
+    ])
+    .unwrap();
+    assert!(matches!(
+        provider_flag.command,
+        Some(Commands::Models {
+            provider,
+            action: Some(ModelsAction::Keep { model_ids }),
+            ..
+        }) if provider == "kilo" && model_ids == ["kilo/model-a"]
+    ));
+
+    let provider_after =
+        Cli::try_parse_from(["ocrun", "models", "keep", "model-a", "--provider", "kilo"]).unwrap();
+    assert!(matches!(
+        provider_after.command,
+        Some(Commands::Models { provider, .. }) if provider == "kilo"
+    ));
+
+    assert!(matches!(
+        Cli::try_parse_from(["ocrun", "models", "--provider", "custom", "--free"])
+            .unwrap().command,
+        Some(Commands::Models { provider, free: true, all: false, .. }) if provider == "custom"
+    ));
+
+    assert!(matches!(
+        Cli::try_parse_from(["ocrun", "models", "hide-provider", "kilo"])
+            .unwrap().command,
+        Some(Commands::Models { action: Some(ModelsAction::HideProvider { provider }), .. })
+            if provider == "kilo"
     ));
 
     let bench = Cli::try_parse_from([
@@ -51,6 +92,91 @@ fn models_and_bench_cli_options_parse() {
             verbose: false,
         }) if models == "one,two"
     ));
+}
+
+#[test]
+fn kilo_nested_model_ids_preserve_slashes_and_free_suffixes() {
+    let output = [
+        "kilo/particle-ai/particle-1:free",
+        "kilo/~recursive/flint-latest:free",
+        "kilo/nvidia/nemotron-3-ultra-550b-a55b:free",
+        "kilo/upstage/solar-mini-4-5-free",
+        "kilo/kilo-auto/free",
+        "kilo/paid/model-v2",
+    ]
+    .join("\n");
+    let catalog = parse_catalog_output(&output)
+        .into_iter()
+        .filter(|model| model.id.starts_with("kilo/"))
+        .collect::<Vec<_>>();
+
+    assert_eq!(catalog[0].id, "kilo/particle-ai/particle-1:free");
+    assert_eq!(catalog[1].id, "kilo/~recursive/flint-latest:free");
+    assert_eq!(catalog[2].id, "kilo/nvidia/nemotron-3-ultra-550b-a55b:free");
+    assert_eq!(catalog[3].id, "kilo/upstage/solar-mini-4-5-free");
+    assert_eq!(catalog[4].id, "kilo/kilo-auto/free");
+    assert!(catalog[..5].iter().all(CatalogModel::is_free));
+    assert!(!catalog[5].is_free());
+}
+
+#[test]
+fn kilo_keep_disables_paid_and_unkept_free_nested_models_only() {
+    let base = std::env::temp_dir().join(format!("ockeep-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let config_path = engine_dir(&base, "config")
+        .join("opencode")
+        .join("opencode.jsonc");
+    fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+    fs::write(
+        &config_path,
+        r#"{"providers":{"opencode":{"models":{"keep":{"name":"OpenCode tag"}}},"kilo":{}}}"#,
+    )
+    .unwrap();
+    let catalog = parse_catalog_output(
+        "kilo/particle-ai/particle-1:free\nkilo/~recursive/flint-latest:free\nkilo/kilo-auto/free\nkilo/paid/model-v2",
+    )
+    .into_iter()
+    .filter(|model| model.id.starts_with("kilo/"))
+    .collect::<Vec<_>>();
+
+    apply_model_action(
+        &base,
+        "kilo",
+        ModelsAction::Keep {
+            model_ids: vec!["particle-ai/particle-1:free".into()],
+        },
+        &catalog,
+    )
+    .unwrap();
+    let text = fs::read_to_string(&config_path).unwrap();
+    let config: Value = serde_json::from_str(&text).unwrap();
+    let models = &config["providers"]["kilo"]["models"];
+    assert!(
+        models["particle-ai/particle-1:free"]
+            .get("disabled")
+            .is_none()
+    );
+    assert_eq!(models["~recursive/flint-latest:free"]["disabled"], true);
+    assert_eq!(models["kilo-auto/free"]["disabled"], true);
+    assert_eq!(models["paid/model-v2"]["disabled"], true);
+    assert_eq!(
+        config["providers"]["opencode"]["models"]["keep"]["name"],
+        "OpenCode tag"
+    );
+
+    let before_bad_keep = fs::read(&config_path).unwrap();
+    let error = apply_model_action(
+        &base,
+        "kilo",
+        ModelsAction::Keep {
+            model_ids: vec!["typo/model".into()],
+        },
+        &catalog,
+    )
+    .unwrap_err();
+    assert!(error.contains("not in the kilo catalog"));
+    assert_eq!(fs::read(&config_path).unwrap(), before_bad_keep);
+    let _ = fs::remove_dir_all(base);
 }
 
 #[test]
@@ -204,6 +330,55 @@ fn ctl_rotate_and_probe_are_forwarded_to_the_live_session() {
     );
     server.join().unwrap();
     let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn isolated_service_port_skips_default_and_rotates_when_saved_port_is_occupied() {
+    let base = std::env::temp_dir().join(format!("ocport-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let config_path = engine_dir(&base, "config").join("opencode/service.json");
+    fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+    fs::write(
+        &config_path,
+        json!({"port": SYSTEM_OPENCODE_SERVICE_PORT, "marker": "preserve"}).to_string(),
+    )
+    .unwrap();
+
+    let selected = ensure_isolated_service_port(&base).unwrap();
+    assert_ne!(selected, SYSTEM_OPENCODE_SERVICE_PORT);
+    assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, selected)).is_ok());
+
+    let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let occupied_port = occupied.local_addr().unwrap().port();
+    fs::write(
+        &config_path,
+        json!({"port": occupied_port, "marker": "preserve"}).to_string(),
+    )
+    .unwrap();
+    let rotated = ensure_isolated_service_port(&base).unwrap();
+    assert_ne!(rotated, occupied_port);
+    assert_ne!(rotated, SYSTEM_OPENCODE_SERVICE_PORT);
+    assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, rotated)).is_ok());
+    assert_eq!(occupied.local_addr().unwrap().port(), occupied_port);
+    let saved: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(saved["port"], rotated);
+    assert_eq!(saved["marker"], "preserve");
+
+    drop(occupied);
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn stop_isolated_engine_never_targets_external_service_on_default_port() {
+    let external_opencode = "/opt/homebrew/bin/opencode";
+    assert_eq!(
+        isolated_service_stop_target(4242, SYSTEM_OPENCODE_SERVICE_PORT, external_opencode, true,),
+        None
+    );
+    assert_eq!(
+        isolated_service_stop_target(4242, 49375, external_opencode, true),
+        Some(4242)
+    );
 }
 
 #[cfg(unix)]

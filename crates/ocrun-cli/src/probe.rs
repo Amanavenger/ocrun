@@ -190,8 +190,14 @@ fn run_probe_with_proxy_mode(
         run_probe_model(&binary, &root, &config.probe_model, proxy.clone())?;
     let mut fallback_model = String::new();
     if missing_model {
-        let catalog = catalog_models(base, false, proxy.as_deref(), preserve_running_service)?;
-        let catalog = overlay_config_models(base, catalog)?;
+        let catalog = catalog_models(
+            base,
+            "opencode",
+            false,
+            proxy.as_deref(),
+            preserve_running_service,
+        )?;
+        let catalog = overlay_config_models(base, "opencode", catalog)?;
         let Some(fallback) = select_fallback_model(&catalog, &config.probe_model) else {
             return Ok((Usage::Unverified, String::new()));
         };
@@ -220,7 +226,7 @@ fn run_probe_model(
             .current_dir(&work)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        engine_env(&mut command, &work);
+        engine_env(&mut command, &work)?;
         set_proxy_env(&mut command, proxy.clone());
         let process = run_timed_output(&mut command, PROBE_TIMEOUT).unwrap_or_default();
         if is_missing_model_output(&process.text) {

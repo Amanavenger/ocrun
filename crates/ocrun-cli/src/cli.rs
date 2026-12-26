@@ -52,8 +52,17 @@ pub(crate) enum Commands {
         set_model: Option<String>,
     },
     Models {
-        #[arg(long)]
+        #[arg(
+            long,
+            global = true,
+            default_value = "opencode",
+            value_name = "PROVIDER"
+        )]
+        provider: String,
+        #[arg(long, conflicts_with = "free")]
         all: bool,
+        #[arg(long)]
+        free: bool,
         #[arg(long)]
         refresh: bool,
         #[arg(long)]
@@ -129,6 +138,12 @@ pub(crate) enum ModelsAction {
         label: String,
     },
     Reset,
+    HideProvider {
+        provider: String,
+    },
+    ShowProvider {
+        provider: String,
+    },
 }
 #[derive(Subcommand)]
 pub(crate) enum ProxyCommand {

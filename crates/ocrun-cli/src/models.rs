@@ -43,10 +43,10 @@ pub(crate) struct CatalogModel {
 
 impl CatalogModel {
     pub(crate) fn is_free(&self) -> bool {
-        self.id
-            .rsplit('/')
-            .next()
-            .is_some_and(|id| id.to_ascii_lowercase().contains("-free"))
+        let id = self.id.to_ascii_lowercase();
+        id.ends_with(":free")
+            || id.ends_with("-free")
+            || id.ends_with("/free")
             || self.cost_is_zero == Some(true)
             || (self.cost_input == Some(0.0) && self.cost_output == Some(0.0))
     }
@@ -160,38 +160,87 @@ struct ManagedOverrides {
     provider_created: bool,
     models_created: bool,
     models: BTreeMap<String, ManagedModel>,
+    #[serde(default)]
+    by_provider: BTreeMap<String, ProviderManagedOverrides>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProviderManagedOverrides {
+    providers_created: bool,
+    provider_created: bool,
+    models_created: bool,
+    models: BTreeMap<String, ManagedModel>,
+}
+
+pub(crate) struct ModelsOptions {
+    pub(crate) provider: String,
+    pub(crate) all: bool,
+    pub(crate) free: bool,
+    pub(crate) refresh: bool,
+    pub(crate) as_json: bool,
+    pub(crate) action: Option<ModelsAction>,
 }
 
 pub(crate) fn models_command(
     base: &Path,
     config: &Config,
-    all: bool,
-    refresh: bool,
-    as_json: bool,
-    action: Option<ModelsAction>,
+    options: ModelsOptions,
 ) -> Result<(), String> {
+    let ModelsOptions {
+        provider,
+        all,
+        free,
+        refresh,
+        as_json,
+        action,
+    } = options;
+    let provider = provider.as_str();
+    validate_provider(provider)?;
     if let Some(action) = &action {
-        if all || refresh || as_json {
+        if all || free || refresh || as_json {
             return Err("list flags cannot be combined with a models management subcommand".into());
         }
-        if matches!(action, ModelsAction::Reset) {
-            reset_model_overrides(base)?;
-            println!("model overrides reset");
-            return Ok(());
+        match action {
+            ModelsAction::Reset => {
+                reset_model_overrides(base, provider)?;
+                println!("{provider} model overrides reset");
+                return Ok(());
+            }
+            ModelsAction::HideProvider { provider } => {
+                set_provider_hidden(base, provider, true)?;
+                println!("provider {provider} hidden");
+                return Ok(());
+            }
+            ModelsAction::ShowProvider { provider } => {
+                set_provider_hidden(base, provider, false)?;
+                println!("provider {provider} shown");
+                return Ok(());
+            }
+            _ => {}
         }
     }
 
     let route = command_route(base, config)?;
-    let catalog = catalog_models(base, refresh, route.proxy.as_deref(), route.live_session)?;
-    let mut models = overlay_config_models(base, catalog)?;
+    let catalog = catalog_models(
+        base,
+        provider,
+        refresh,
+        route.proxy.as_deref(),
+        route.live_session,
+    )?;
+    let mut models = overlay_config_models(base, provider, catalog.clone())?;
 
     if let Some(action) = action {
-        let message = apply_model_action(base, action, &models)?;
+        let message = apply_model_action(base, provider, action, &catalog)?;
         println!("{message}");
         return Ok(());
     }
 
-    models.retain(|model| all || model.is_free());
+    let show_free = free || (!all && matches!(provider, "opencode" | "kilo"));
+    if show_free {
+        models.retain(CatalogModel::is_free);
+    }
     models.sort_by(|left, right| left.id.cmp(&right.id));
     if as_json {
         println!(
@@ -206,6 +255,7 @@ pub(crate) fn models_command(
 
 pub(crate) fn catalog_models(
     base: &Path,
+    provider: &str,
     refresh: bool,
     proxy: Option<&str>,
     preserve_running_service: bool,
@@ -226,23 +276,15 @@ pub(crate) fn catalog_models(
         let _ = fs::remove_file(model_cache);
     }
 
-    let mut verbose_args = vec!["models", "opencode", "--verbose"];
-    if refresh {
-        verbose_args.push("--refresh");
-    }
-    let verbose = run_opencode_command(&binary, base, &workdir, proxy, &verbose_args)?;
-    let mut models = parse_catalog_output(&verbose.text);
+    let args = ["models", "--standalone"];
+    let catalog_output = run_opencode_command(&binary, base, &workdir, proxy, &args)?;
+    let provider_prefix = format!("{provider}/");
+    let mut models = parse_catalog_output(&catalog_output.text);
+    models.retain(|model| model.id.starts_with(&provider_prefix));
 
-    if !verbose.status_ok || models.is_empty() {
-        let plain_args = ["models"];
-        let plain = run_opencode_command(&binary, base, &workdir, proxy, &plain_args)?;
-        models.extend(parse_catalog_output(&plain.text));
-        models.sort_by(|left, right| left.id.cmp(&right.id));
-        models.dedup_by(|left, right| left.id == right.id);
-    }
-
-    // OpenCode v2.6.7 currently emits IDs only and rejects the provider/verbose flags.
-    // Its authenticated local API exposes the same provider catalog with model metadata.
+    // OpenCode v2's models command only emits IDs. Its authenticated local API can
+    // provide metadata when it is available, but catalog membership comes from the
+    // standalone `models` output above.
     let need_metadata = models.iter().any(|model| {
         model.display_name.is_none()
             && model.reasoning.is_none()
@@ -258,24 +300,25 @@ pub(crate) fn catalog_models(
             &["api", "GET", "/api/model"],
         )?;
         if api.status_ok {
-            let api_models = parse_model_api(&api.text);
+            let api_models = parse_model_api(provider, &api.text);
             merge_catalog_models(&mut models, api_models);
         }
     }
 
-    models.retain(|model| model.id.starts_with("opencode/"));
+    let provider_prefix = format!("{provider}/");
+    models.retain(|model| model.id.starts_with(&provider_prefix));
     models.sort_by(|left, right| left.id.cmp(&right.id));
     models.dedup_by(|left, right| left.id == right.id);
     if models.is_empty() {
-        return Err(if verbose.timed_out {
+        return Err(if catalog_output.timed_out {
             "OpenCode model catalog timed out".into()
         } else {
             format!(
-                "OpenCode returned no opencode models{}",
-                if verbose.text.trim().is_empty() {
+                "OpenCode returned no {provider} models{}",
+                if catalog_output.text.trim().is_empty() {
                     String::new()
                 } else {
-                    format!(": {}", verbose.text.trim())
+                    format!(": {}", catalog_output.text.trim())
                 }
             )
         });
@@ -296,7 +339,7 @@ fn run_opencode_command(
         .current_dir(workdir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    engine_env(&mut command, base);
+    engine_env(&mut command, base)?;
     set_proxy_env(&mut command, proxy.map(str::to_owned));
     run_timed_output(&mut command, CATALOG_TIMEOUT)
 }
@@ -329,7 +372,7 @@ pub(crate) fn parse_catalog_output(text: &str) -> Vec<CatalogModel> {
     let mut models = Vec::new();
     let mut index = 0;
     while index < lines.len() {
-        let Some(id) = parse_opencode_model_id(lines[index]) else {
+        let Some(id) = parse_provider_model_id(lines[index]) else {
             index += 1;
             continue;
         };
@@ -385,10 +428,10 @@ pub(crate) fn parse_catalog_output(text: &str) -> Vec<CatalogModel> {
     models
 }
 
-fn parse_opencode_model_id(line: &str) -> Option<String> {
+fn parse_provider_model_id(line: &str) -> Option<String> {
     let line = line.trim();
-    let (provider, model) = line.split_once('/')?;
-    if provider != "opencode" || model.is_empty() || line.chars().any(char::is_whitespace) {
+    let separator = line.find('/')?;
+    if separator == 0 || separator + 1 == line.len() || line.chars().any(char::is_whitespace) {
         return None;
     }
     Some(line.to_owned())
@@ -430,7 +473,7 @@ fn read_cost(cost: &Value, model: &mut CatalogModel) {
     }));
 }
 
-pub(crate) fn parse_model_api(text: &str) -> Vec<CatalogModel> {
+pub(crate) fn parse_model_api(provider: &str, text: &str) -> Vec<CatalogModel> {
     let Ok(value) = serde_json::from_str::<Value>(text) else {
         return Vec::new();
     };
@@ -440,13 +483,14 @@ pub(crate) fn parse_model_api(text: &str) -> Vec<CatalogModel> {
     };
     entries
         .iter()
-        .filter(|entry| entry["providerID"].as_str() == Some("opencode"))
+        .filter(|entry| entry["providerID"].as_str() == Some(provider))
         .filter_map(|entry| {
             let short_id = entry["modelID"].as_str().or_else(|| entry["id"].as_str())?;
-            let id = if short_id.starts_with("opencode/") {
+            let prefix = format!("{provider}/");
+            let id = if short_id.starts_with(&prefix) {
                 short_id.to_owned()
             } else {
-                format!("opencode/{short_id}")
+                format!("{prefix}{short_id}")
             };
             let mut model = CatalogModel {
                 id,
@@ -472,7 +516,7 @@ pub(crate) fn parse_model_api(text: &str) -> Vec<CatalogModel> {
         .collect()
 }
 
-fn merge_catalog_models(target: &mut Vec<CatalogModel>, incoming: Vec<CatalogModel>) {
+fn merge_catalog_models(target: &mut [CatalogModel], incoming: Vec<CatalogModel>) {
     for model in incoming {
         if let Some(existing) = target.iter_mut().find(|candidate| candidate.id == model.id) {
             if model.display_name.is_some() {
@@ -501,8 +545,6 @@ fn merge_catalog_models(target: &mut Vec<CatalogModel>, incoming: Vec<CatalogMod
             if model.enabled.is_some() {
                 existing.enabled = model.enabled;
             }
-        } else {
-            target.push(model);
         }
     }
 }
@@ -614,17 +656,19 @@ pub(crate) fn strip_jsonc(input: &str) -> Result<String, String> {
 
 pub(crate) fn overlay_config_models(
     base: &Path,
+    provider: &str,
     catalog: Vec<CatalogModel>,
 ) -> Result<Vec<CatalogModel>, String> {
     let root = load_jsonc_config(&model_config_path(base))?;
-    let config_models = root["providers"]["opencode"]["models"].as_object();
+    let config_models = root["providers"][provider]["models"].as_object();
+    let prefix = format!("{provider}/");
     let mut by_id = catalog
         .into_iter()
         .map(|model| (model.id.clone(), model))
         .collect::<BTreeMap<_, _>>();
     if let Some(config_models) = config_models {
         for (short_id, config_model) in config_models {
-            let id = format!("opencode/{short_id}");
+            let id = format!("{prefix}{short_id}");
             let model = by_id.entry(id.clone()).or_insert_with(|| CatalogModel {
                 id,
                 ..CatalogModel::default()
@@ -640,8 +684,9 @@ pub(crate) fn overlay_config_models(
     Ok(by_id.into_values().collect())
 }
 
-fn apply_model_action(
+pub(crate) fn apply_model_action(
     base: &Path,
+    provider_name: &str,
     action: ModelsAction,
     catalog: &[CatalogModel],
 ) -> Result<String, String> {
@@ -652,75 +697,97 @@ fn apply_model_action(
         .ok_or("OpenCode config must contain a JSON object")?;
     let state_path = models_state_path(base);
     let mut state = load_managed_overrides(&state_path)?;
-    if !state.initialized {
-        state.providers_created = !root_object.contains_key("providers");
-        state.provider_created = !root_object
-            .get("providers")
-            .and_then(Value::as_object)
-            .is_some_and(|providers| providers.contains_key("opencode"));
-        state.models_created = !root_object
-            .get("providers")
-            .and_then(|providers| providers.get("opencode"))
-            .and_then(Value::as_object)
-            .is_some_and(|provider| provider.contains_key("models"));
-        state.initialized = true;
-    }
+    let providers_existed = root_object.contains_key("providers");
+    let providers = ensure_object(root_object, "providers")?;
+    let provider_existed = providers.contains_key(provider_name);
+    let provider_value = providers.get(provider_name);
+    let models_existed = provider_value
+        .and_then(Value::as_object)
+        .is_some_and(|provider| provider.contains_key("models"));
 
     let mut providers = ensure_object(root_object, "providers")?;
-    let mut provider = ensure_object(&mut providers, "opencode")?;
+    let mut provider = ensure_object(&mut providers, provider_name)?;
     let mut model_map = ensure_object(&mut provider, "models")?;
-
-    let known = catalog
+    let prefix = format!("{provider_name}/");
+    let live_catalog = catalog
         .iter()
         .map(|model| model.id.clone())
-        .chain(model_map.keys().map(|model| format!("opencode/{model}")))
+        .collect::<BTreeSet<_>>();
+    let known = live_catalog
+        .iter()
+        .cloned()
+        .chain(model_map.keys().map(|model| format!("{prefix}{model}")))
         .collect::<BTreeSet<_>>();
     let changes = match action.clone() {
         ModelsAction::Keep { model_ids } => {
-            let kept = normalize_ids(model_ids)?;
-            ensure_known(&kept, &known)?;
-            known
+            let kept = resolve_model_ids(model_ids, provider_name, &live_catalog)?;
+            live_catalog
                 .iter()
                 .map(|id| {
-                    let short = model_key(id)?;
                     Ok((
-                        short,
+                        model_key(provider_name, id)?,
                         "disabled".to_owned(),
                         (!kept.contains(id)).then_some(json!(true)),
                     ))
                 })
                 .collect::<Result<Vec<_>, String>>()?
         }
-        ModelsAction::Hide { model_ids } => normalize_ids(model_ids)?
+        ModelsAction::Hide { model_ids } => resolve_model_ids(model_ids, provider_name, &known)?
             .into_iter()
-            .map(|id| Ok((model_key(&id)?, "disabled".into(), Some(json!(true)))))
+            .map(|id| {
+                Ok((
+                    model_key(provider_name, &id)?,
+                    "disabled".into(),
+                    Some(json!(true)),
+                ))
+            })
             .collect::<Result<Vec<_>, String>>()?,
-        ModelsAction::Show { model_ids } => normalize_ids(model_ids)?
+        ModelsAction::Show { model_ids } => resolve_model_ids(model_ids, provider_name, &known)?
             .into_iter()
-            .map(|id| Ok((model_key(&id)?, "disabled".into(), None)))
+            .map(|id| Ok((model_key(provider_name, &id)?, "disabled".into(), None)))
             .collect::<Result<Vec<_>, String>>()?,
         ModelsAction::Tag { model_id, label } => {
-            let id = normalize_model_id(&model_id)?;
-            ensure_known(&BTreeSet::from([id.clone()]), &known)?;
-            vec![(model_key(&id)?, "name".into(), Some(json!(label)))]
+            let id = resolve_model_ids(vec![model_id], provider_name, &known)?
+                .into_iter()
+                .next()
+                .ok_or("model ID is required")?;
+            vec![(
+                model_key(provider_name, &id)?,
+                "name".into(),
+                Some(json!(label)),
+            )]
         }
-        ModelsAction::Reset => unreachable!("reset is handled before catalog loading"),
+        ModelsAction::Reset
+        | ModelsAction::HideProvider { .. }
+        | ModelsAction::ShowProvider { .. } => {
+            unreachable!("reset and provider policies are handled before model catalog loading")
+        }
     };
 
+    let managed = state
+        .by_provider
+        .entry(provider_name.to_owned())
+        .or_insert_with(|| ProviderManagedOverrides {
+            providers_created: !providers_existed,
+            provider_created: !provider_existed,
+            models_created: !models_existed,
+            models: BTreeMap::new(),
+        });
     for (short_id, field, desired) in changes {
         let model_value = model_map
             .entry(short_id.clone())
             .or_insert_with(|| json!({}));
-        let model_object = model_value
-            .as_object_mut()
-            .ok_or_else(|| format!("model config for opencode/{short_id} must be an object"))?;
-        let managed_model = state
-            .models
-            .entry(short_id.clone())
-            .or_insert_with(|| ManagedModel {
-                existed: !model_object.is_empty(),
-                fields: BTreeMap::new(),
-            });
+        let model_object = model_value.as_object_mut().ok_or_else(|| {
+            format!("model config for {provider_name}/{short_id} must be an object")
+        })?;
+        let managed_model =
+            managed
+                .models
+                .entry(short_id.clone())
+                .or_insert_with(|| ManagedModel {
+                    existed: !model_object.is_empty(),
+                    fields: BTreeMap::new(),
+                });
         let managed_field = managed_model
             .fields
             .entry(field.clone())
@@ -739,7 +806,7 @@ fn apply_model_action(
     }
 
     provider.insert("models".into(), Value::Object(model_map));
-    providers.insert("opencode".into(), Value::Object(provider));
+    providers.insert(provider_name.to_owned(), Value::Object(provider));
     root_object.insert("providers".into(), Value::Object(providers));
     set_private_dir(path.parent().ok_or("OpenCode config path has no parent")?);
     atomic_write(
@@ -750,13 +817,82 @@ fn apply_model_action(
         &path,
         serde_json::to_vec_pretty(&root).map_err(|error| error.to_string())?,
     )?;
-    Ok(match action {
-        ModelsAction::Keep { .. } => "OpenCode model allowlist updated".into(),
-        ModelsAction::Hide { .. } => "OpenCode models hidden".into(),
-        ModelsAction::Show { .. } => "OpenCode models shown".into(),
-        ModelsAction::Tag { .. } => "OpenCode model tag saved".into(),
-        ModelsAction::Reset => unreachable!(),
-    })
+    let action_name = match action {
+        ModelsAction::Keep { .. } => "allowlist updated",
+        ModelsAction::Hide { .. } => "models hidden",
+        ModelsAction::Show { .. } => "models shown",
+        ModelsAction::Tag { .. } => "model tag saved",
+        _ => unreachable!(),
+    };
+    Ok(format!("{provider_name} {action_name}"))
+}
+
+fn validate_provider(provider: &str) -> Result<(), String> {
+    if provider.is_empty() || provider.contains('/') || provider.chars().any(char::is_whitespace) {
+        return Err(format!("invalid provider ID {provider:?}"));
+    }
+    Ok(())
+}
+
+fn resolve_model_ids(
+    ids: Vec<String>,
+    provider: &str,
+    known: &BTreeSet<String>,
+) -> Result<BTreeSet<String>, String> {
+    let prefix = format!("{provider}/");
+    ids.into_iter()
+        .map(|id| {
+            let id = id.trim();
+            if known.contains(id) {
+                return Ok(id.to_owned());
+            }
+            let prefixed = format!("{prefix}{id}");
+            if known.contains(&prefixed) {
+                return Ok(prefixed);
+            }
+            Err(format!("model {id:?} is not in the {provider} catalog"))
+        })
+        .collect()
+}
+
+fn model_key(provider: &str, id: &str) -> Result<String, String> {
+    let prefix = format!("{provider}/");
+    id.strip_prefix(&prefix)
+        .filter(|model| !model.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| format!("expected a {provider} model ID, got {id:?}"))
+}
+
+fn set_provider_hidden(base: &Path, provider: &str, hidden: bool) -> Result<(), String> {
+    validate_provider(provider)?;
+    let path = model_config_path(base);
+    let mut root = load_jsonc_config(&path)?;
+    let root_object = root
+        .as_object_mut()
+        .ok_or("OpenCode config must contain a JSON object")?;
+    let mut policies = match root_object.get("policies") {
+        Some(Value::Array(policies)) => policies.clone(),
+        Some(_) => return Err("OpenCode config key \"policies\" must be an array".into()),
+        None => Vec::new(),
+    };
+    let matches_policy = |policy: &Value| {
+        policy["action"].as_str() == Some("provider.use")
+            && policy["resource"].as_str() == Some(provider)
+            && policy["effect"].as_str() == Some("deny")
+    };
+    if hidden {
+        if !policies.iter().any(matches_policy) {
+            policies.push(json!({"action":"provider.use","resource":provider,"effect":"deny"}));
+        }
+    } else {
+        policies.retain(|policy| !matches_policy(policy));
+    }
+    root_object.insert("policies".into(), Value::Array(policies));
+    set_private_dir(path.parent().ok_or("OpenCode config path has no parent")?);
+    atomic_write(
+        &path,
+        serde_json::to_vec_pretty(&root).map_err(|error| error.to_string())?,
+    )
 }
 
 fn ensure_object(object: &mut Map<String, Value>, key: &str) -> Result<Map<String, Value>, String> {
@@ -765,38 +901,6 @@ fn ensure_object(object: &mut Map<String, Value>, key: &str) -> Result<Map<Strin
         .as_object()
         .cloned()
         .ok_or_else(|| format!("OpenCode config key {key:?} must be an object"))
-}
-
-fn normalize_ids(ids: Vec<String>) -> Result<BTreeSet<String>, String> {
-    ids.iter().map(|id| normalize_model_id(id)).collect()
-}
-
-fn normalize_model_id(id: &str) -> Result<String, String> {
-    let id = id.trim();
-    if id.is_empty() {
-        return Err("model ID cannot be empty".into());
-    }
-    if id.starts_with("opencode/") && id.len() > "opencode/".len() {
-        Ok(id.to_owned())
-    } else if !id.contains('/') {
-        Ok(format!("opencode/{id}"))
-    } else {
-        Err(format!("expected an opencode model ID, got {id:?}"))
-    }
-}
-
-fn model_key(id: &str) -> Result<String, String> {
-    id.strip_prefix("opencode/")
-        .filter(|model| !model.is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| format!("expected an opencode model ID, got {id:?}"))
-}
-
-fn ensure_known(ids: &BTreeSet<String>, known: &BTreeSet<String>) -> Result<(), String> {
-    if let Some(unknown) = ids.iter().find(|id| !known.contains(*id)) {
-        return Err(format!("model {unknown:?} is not in the opencode catalog"));
-    }
-    Ok(())
 }
 
 fn load_managed_overrides(path: &Path) -> Result<ManagedOverrides, String> {
@@ -810,54 +914,75 @@ fn load_managed_overrides(path: &Path) -> Result<ManagedOverrides, String> {
     }
 }
 
-fn reset_model_overrides(base: &Path) -> Result<(), String> {
+fn reset_model_overrides(base: &Path, provider_name: &str) -> Result<(), String> {
     let state_path = models_state_path(base);
-    let state = load_managed_overrides(&state_path)?;
+    let mut state = load_managed_overrides(&state_path)?;
     if !state_path.exists() {
         return Ok(());
     }
     let path = model_config_path(base);
     let mut root = load_jsonc_config(&path)?;
     let mut changed = false;
-    if let Some(root_object) = root.as_object_mut()
-        && let Some(providers) = root_object
+    if let Some(root_object) = root.as_object_mut() {
+        let mut remove_root_providers = false;
+        if let Some(providers) = root_object
             .get_mut("providers")
             .and_then(Value::as_object_mut)
-        && let Some(provider) = providers.get_mut("opencode").and_then(Value::as_object_mut)
-        && let Some(model_map) = provider.get_mut("models").and_then(Value::as_object_mut)
-    {
-        for (short_id, managed_model) in &state.models {
-            let Some(model_value) = model_map.get_mut(short_id) else {
-                continue;
-            };
-            let Some(model_object) = model_value.as_object_mut() else {
-                continue;
-            };
-            for (field, managed_field) in &managed_model.fields {
-                if FieldState::read(Some(model_object), field) == managed_field.applied {
-                    managed_field.original.write(model_object, field);
-                    changed = true;
+        {
+            if let Some(scope) = state.by_provider.remove(provider_name) {
+                if let Some(provider) = providers
+                    .get_mut(provider_name)
+                    .and_then(Value::as_object_mut)
+                {
+                    changed |= restore_managed_models(provider, &scope.models);
+                    if scope.models_created
+                        && provider
+                            .get("models")
+                            .and_then(Value::as_object)
+                            .is_some_and(Map::is_empty)
+                    {
+                        provider.remove("models");
+                        changed = true;
+                    }
+                    if scope.provider_created && provider.is_empty() {
+                        providers.remove(provider_name);
+                        changed = true;
+                    }
+                }
+                if scope.providers_created && providers.is_empty() {
+                    remove_root_providers = true;
                 }
             }
-            if !managed_model.existed && model_object.is_empty() {
-                model_map.remove(short_id);
-                changed = true;
+
+            if provider_name == "opencode" {
+                if let Some(provider) = providers.get_mut("opencode").and_then(Value::as_object_mut)
+                {
+                    changed |= restore_managed_models(provider, &state.models);
+                    if state.models_created
+                        && provider
+                            .get("models")
+                            .and_then(Value::as_object)
+                            .is_some_and(Map::is_empty)
+                    {
+                        provider.remove("models");
+                        changed = true;
+                    }
+                    if state.provider_created && provider.is_empty() {
+                        providers.remove("opencode");
+                        changed = true;
+                    }
+                }
+                if state.providers_created && providers.is_empty() {
+                    remove_root_providers = true;
+                }
+                state.initialized = false;
+                state.providers_created = false;
+                state.provider_created = false;
+                state.models_created = false;
+                state.models.clear();
             }
         }
-        if state.models_created
-            && provider
-                .get("models")
-                .and_then(Value::as_object)
-                .is_some_and(Map::is_empty)
-        {
-            provider.remove("models");
-            changed = true;
-        }
-        if state.provider_created && provider.is_empty() {
-            providers.remove("opencode");
-            changed = true;
-        }
-        if state.providers_created && providers.is_empty() {
+        if remove_root_providers {
             root_object.remove("providers");
             changed = true;
         }
@@ -868,9 +993,46 @@ fn reset_model_overrides(base: &Path) -> Result<(), String> {
             serde_json::to_vec_pretty(&root).map_err(|error| error.to_string())?,
         )?;
     }
-    fs::remove_file(&state_path)
-        .map_err(|error| format!("could not remove managed model overrides: {error}"))?;
+    if state.by_provider.is_empty() && state.models.is_empty() && !state.initialized {
+        fs::remove_file(&state_path)
+            .map_err(|error| format!("could not remove managed model overrides: {error}"))?;
+    } else {
+        atomic_write(
+            &state_path,
+            serde_json::to_vec_pretty(&state).map_err(|error| error.to_string())?,
+        )?;
+    }
     Ok(())
+}
+
+fn restore_managed_models(
+    provider: &mut Map<String, Value>,
+    models: &BTreeMap<String, ManagedModel>,
+) -> bool {
+    let Some(model_map) = provider.get_mut("models").and_then(Value::as_object_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    let mut remove_models = Vec::new();
+    for (model_id, managed_model) in models {
+        let Some(model_object) = model_map.get_mut(model_id).and_then(Value::as_object_mut) else {
+            continue;
+        };
+        for (field, managed_field) in &managed_model.fields {
+            if FieldState::read(Some(model_object), field) == managed_field.applied {
+                managed_field.original.write(model_object, field);
+                changed = true;
+            }
+        }
+        if !managed_model.existed && model_object.is_empty() {
+            remove_models.push(model_id.clone());
+        }
+    }
+    for model_id in remove_models {
+        model_map.remove(&model_id);
+        changed = true;
+    }
+    changed
 }
 
 fn print_models_table(models: &[CatalogModel]) {
@@ -969,7 +1131,11 @@ pub(crate) fn select_fallback_model<'a>(
     models: &'a [CatalogModel],
     current_model: &str,
 ) -> Option<&'a CatalogModel> {
-    let current = normalize_model_id(current_model).ok()?;
+    let current = if current_model.starts_with("opencode/") {
+        current_model.to_owned()
+    } else {
+        format!("opencode/{current_model}")
+    };
     let mut candidates = models
         .iter()
         .filter(|model| model.id != current)
@@ -1013,7 +1179,10 @@ other/paid-chat
   "name": "Paid Chat"
 }
 "#;
-        let models = parse_catalog_output(output);
+        let models = parse_catalog_output(output)
+            .into_iter()
+            .filter(|model| model.id.starts_with("opencode/"))
+            .collect::<Vec<_>>();
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, "opencode/free-chat");
         assert_eq!(models[0].display_name.as_deref(), Some("Free Chat"));
@@ -1026,7 +1195,7 @@ other/paid-chat
     #[test]
     fn parses_live_v2_model_api_metadata_and_free_costs() {
         let body = r#"{"location":{"directory":"/tmp/project"},"data":[{"id":"free-chat","modelID":"free-chat","providerID":"opencode","type":"chat","name":"Free Chat","capabilities":{"reasoning":true,"tools":true},"cost":[{"input":0,"output":0}],"limit":{"context":64000,"output":4096},"enabled":true},{"id":"paid-chat","modelID":"paid-chat","providerID":"openai","type":"chat"}]}"#;
-        let models = parse_model_api(body);
+        let models = parse_model_api("opencode", body);
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, "opencode/free-chat");
         assert_eq!(models[0].display_name.as_deref(), Some("Free Chat"));
@@ -1126,6 +1295,7 @@ other/paid-chat
 
         apply_model_action(
             &base,
+            "opencode",
             ModelsAction::Keep {
                 model_ids: vec!["opencode/one-free".into()],
             },
@@ -1143,6 +1313,7 @@ other/paid-chat
 
         apply_model_action(
             &base,
+            "opencode",
             ModelsAction::Hide {
                 model_ids: vec!["opencode/one-free".into()],
             },
@@ -1151,6 +1322,7 @@ other/paid-chat
         .unwrap();
         apply_model_action(
             &base,
+            "opencode",
             ModelsAction::Show {
                 model_ids: vec!["opencode/one-free".into()],
             },
@@ -1159,6 +1331,7 @@ other/paid-chat
         .unwrap();
         apply_model_action(
             &base,
+            "opencode",
             ModelsAction::Tag {
                 model_id: "opencode/one-free".into(),
                 label: "[Curated] One".into(),
@@ -1172,7 +1345,7 @@ other/paid-chat
             "[Curated] One"
         );
 
-        reset_model_overrides(&base).unwrap();
+        reset_model_overrides(&base, "opencode").unwrap();
         let reset = load_jsonc_config(&path).unwrap();
         assert_eq!(
             reset["providers"]["opencode"]["models"]["one-free"]["name"],
@@ -1191,6 +1364,196 @@ other/paid-chat
         assert_eq!(
             reset["providers"]["anthropic"]["models"]["paid"]["name"],
             "Keep me"
+        );
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn provider_catalog_parsing_keeps_provider_ids_and_cost_free_markers() {
+        let output = "kilo/model-a:free\nkilo/model-b\nopencode/model-c";
+        let models = parse_catalog_output(output)
+            .into_iter()
+            .filter(|model| model.id.starts_with("kilo/"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            models
+                .iter()
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>(),
+            ["kilo/model-a:free", "kilo/model-b"]
+        );
+        assert!(models[0].is_free());
+        assert!(!models[1].is_free());
+
+        let api = r#"{"data":[{"providerID":"kilo","modelID":"model-a","type":"chat","cost":[{"input":0,"output":0}]},{"providerID":"opencode","modelID":"model-b"}]}"#;
+        let parsed = parse_model_api("kilo", api);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, "kilo/model-a");
+        assert!(parsed[0].is_free());
+    }
+
+    #[test]
+    fn provider_model_actions_and_reset_are_isolated() {
+        let base = std::env::temp_dir().join(format!("ocmulti-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let path = model_config_path(&base);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{
+  "providers": {
+    "opencode": { "models": { "oc-one": { "name": "OpenCode original" } } },
+    "kilo": { "models": { "ki-one": { "name": "Kilo original" } } },
+    "anthropic": { "models": { "paid": { "name": "Paid keep" } } }
+  }
+}"#,
+        )
+        .unwrap();
+        let opencode = vec![CatalogModel {
+            id: "opencode/oc-one".into(),
+            ..CatalogModel::default()
+        }];
+        let kilo = vec![
+            CatalogModel {
+                id: "kilo/ki-one".into(),
+                ..CatalogModel::default()
+            },
+            CatalogModel {
+                id: "kilo/ki-two".into(),
+                ..CatalogModel::default()
+            },
+        ];
+
+        apply_model_action(
+            &base,
+            "opencode",
+            ModelsAction::Tag {
+                model_id: "oc-one".into(),
+                label: "OC tag".into(),
+            },
+            &opencode,
+        )
+        .unwrap();
+        apply_model_action(
+            &base,
+            "kilo",
+            ModelsAction::Tag {
+                model_id: "ki-one".into(),
+                label: "Kilo tag".into(),
+            },
+            &kilo,
+        )
+        .unwrap();
+        apply_model_action(
+            &base,
+            "kilo",
+            ModelsAction::Keep {
+                model_ids: vec!["ki-one".into()],
+            },
+            &kilo,
+        )
+        .unwrap();
+        let after_keep = load_jsonc_config(&path).unwrap();
+        assert_eq!(
+            after_keep["providers"]["kilo"]["models"]["ki-two"]["disabled"],
+            true
+        );
+        assert_eq!(
+            after_keep["providers"]["opencode"]["models"]["oc-one"]["name"],
+            "OC tag"
+        );
+
+        reset_model_overrides(&base, "kilo").unwrap();
+        let after_kilo_reset = load_jsonc_config(&path).unwrap();
+        assert_eq!(
+            after_kilo_reset["providers"]["kilo"]["models"]["ki-one"]["name"],
+            "Kilo original"
+        );
+        assert!(
+            after_kilo_reset["providers"]["kilo"]["models"]["ki-two"]
+                .get("disabled")
+                .is_none()
+        );
+        assert_eq!(
+            after_kilo_reset["providers"]["opencode"]["models"]["oc-one"]["name"],
+            "OC tag"
+        );
+
+        apply_model_action(
+            &base,
+            "kilo",
+            ModelsAction::Tag {
+                model_id: "kilo/ki-one".into(),
+                label: "Kilo retained".into(),
+            },
+            &kilo,
+        )
+        .unwrap();
+        reset_model_overrides(&base, "opencode").unwrap();
+        let after_opencode_reset = load_jsonc_config(&path).unwrap();
+        assert_eq!(
+            after_opencode_reset["providers"]["opencode"]["models"]["oc-one"]["name"],
+            "OpenCode original"
+        );
+        assert_eq!(
+            after_opencode_reset["providers"]["kilo"]["models"]["ki-one"]["name"],
+            "Kilo retained"
+        );
+        assert_eq!(
+            after_opencode_reset["providers"]["anthropic"]["models"]["paid"]["name"],
+            "Paid keep"
+        );
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn hide_show_provider_updates_only_matching_deny_policy() {
+        let base = std::env::temp_dir().join(format!("ocpolicy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let path = model_config_path(&base);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{"providers":{"opencode":{"name":"keep"},"kilo":{"name":"also keep"}},"policies":[{"action":"provider.use","resource":"anthropic","effect":"deny"},{"action":"file.read","resource":"*","effect":"allow"}]}"#,
+        ).unwrap();
+
+        set_provider_hidden(&base, "kilo", true).unwrap();
+        set_provider_hidden(&base, "kilo", true).unwrap();
+        let hidden = load_jsonc_config(&path).unwrap();
+        let policies = hidden["policies"].as_array().unwrap();
+        assert_eq!(
+            policies
+                .iter()
+                .filter(|policy| policy["resource"] == "kilo")
+                .count(),
+            1
+        );
+        assert_eq!(hidden["providers"]["opencode"]["name"], "keep");
+        assert_eq!(hidden["providers"]["kilo"]["name"], "also keep");
+
+        set_provider_hidden(&base, "kilo", false).unwrap();
+        let shown = load_jsonc_config(&path).unwrap();
+        let policies = shown["policies"].as_array().unwrap();
+        assert_eq!(
+            policies
+                .iter()
+                .filter(|policy| policy["resource"] == "kilo")
+                .count(),
+            0
+        );
+        assert_eq!(
+            policies
+                .iter()
+                .filter(|policy| policy["resource"] == "anthropic")
+                .count(),
+            1
+        );
+        assert_eq!(
+            policies
+                .iter()
+                .filter(|policy| policy["action"] == "file.read")
+                .count(),
+            1
         );
         let _ = fs::remove_dir_all(base);
     }
