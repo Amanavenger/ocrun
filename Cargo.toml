@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = ["crates/net-trust", "crates/ocrun-egress", "crates/ocrun-cli"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3", default-features = false, features = ["rustls"] }

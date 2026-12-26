@@ -1,0 +1,20 @@
+[package]
+name = "ocrun-cli"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "ocrun"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde.workspace = true
+serde_json.workspace = true
+ureq.workspace = true
+net-trust = { path = "../net-trust" }
+ocrun-egress = { path = "../ocrun-egress" }
