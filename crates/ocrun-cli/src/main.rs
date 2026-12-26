@@ -1,20 +1,24 @@
 #![allow(unused_imports)]
 
 mod backends;
+mod bench;
 mod cli;
 mod config;
 mod control;
 mod engine;
+mod models;
 mod probe;
 mod purge;
 mod status;
 mod trace;
 
 pub(crate) use backends::*;
+pub(crate) use bench::*;
 pub(crate) use cli::*;
 pub(crate) use config::*;
 pub(crate) use control::*;
 pub(crate) use engine::*;
+pub(crate) use models::*;
 pub(crate) use probe::*;
 pub(crate) use purge::*;
 pub(crate) use status::*;
@@ -85,13 +89,26 @@ fn execute(cli: Cli) -> Result<(), String> {
                 println!("probe model saved: {}", config.probe_model);
                 return Ok(());
             }
-            let usage = match model.as_deref() {
-                Some(model) => probe_with_model(&base, &config, Some(model))?,
-                None => probe(&base, &config)?,
-            };
+            let (usage, fallback_model) =
+                probe_with_model_report(&base, &config, model.as_deref())?;
+            if let Some(fallback_model) = fallback_model {
+                println!("probe model fallback: {fallback_model}");
+            }
             println!("{}", usage.label());
             std::process::exit(usage.exit_code());
         }
+        Commands::Models {
+            all,
+            refresh,
+            json,
+            action,
+        } => models_command(&base, &config, all, refresh, json, action),
+        Commands::Bench {
+            models,
+            all_free,
+            timeout,
+            json,
+        } => bench_command(&base, &config, models, all_free, timeout, json),
         Commands::Backend { backend } => {
             config.backend = backend;
             save_config(&base, &config)?;

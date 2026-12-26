@@ -232,10 +232,9 @@ pub(crate) fn port_owner(port: u16) -> Option<String> {
         .nth(1)
         .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
         .filter(|s| !s.is_empty())
+        && let Some(name) = process_name(pid)
     {
-        if let Some(name) = process_name(pid) {
-            return Some(name);
-        }
+        return Some(name);
     }
     let interface = format!("-iTCP:{port}");
     let out = Command::new("lsof")

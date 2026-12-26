@@ -162,47 +162,81 @@ pub(crate) fn run_probe_via_live_gateway(
     config: &Config,
     gateway: &Arc<Gateway>,
 ) -> Result<(Usage, String), String> {
-    run_probe_with_proxy(base, config, local_proxy(Some(gateway)))
+    run_probe_with_proxy_mode(base, config, local_proxy(Some(gateway)), true)
 }
 pub(crate) fn run_probe_with_proxy(
     base: &Path,
     config: &Config,
     proxy: Option<String>,
 ) -> Result<(Usage, String), String> {
+    run_probe_with_proxy_mode(base, config, proxy, false)
+}
+
+fn run_probe_with_proxy_mode(
+    base: &Path,
+    config: &Config,
+    proxy: Option<String>,
+    preserve_running_service: bool,
+) -> Result<(Usage, String), String> {
     let binary = probe_binary()?;
     static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!("ocrun-probe-{}-{seq}", std::process::id()));
-    fs::create_dir_all(&root).map_err(|e| format!("could not create probe profile: {e}"))?;
+    fs::create_dir_all(&root)
+        .map_err(|error| format!("could not create probe profile: {error}"))?;
     let _cleanup = TempCleanup(root.clone());
+
+    let (mut usage, missing_model) =
+        run_probe_model(&binary, &root, &config.probe_model, proxy.clone())?;
+    let mut fallback_model = String::new();
+    if missing_model {
+        let catalog = catalog_models(base, false, proxy.as_deref(), preserve_running_service)?;
+        let catalog = overlay_config_models(base, catalog)?;
+        let Some(fallback) = select_fallback_model(&catalog, &config.probe_model) else {
+            return Ok((Usage::Unverified, String::new()));
+        };
+        fallback_model = fallback.id.clone();
+        (usage, _) = run_probe_model(&binary, &root, &fallback_model, proxy)?;
+    }
+    Ok((usage, fallback_model))
+}
+
+fn run_probe_model(
+    binary: &Path,
+    root: &Path,
+    model: &str,
+    proxy: Option<String>,
+) -> Result<(Usage, bool), String> {
     let mut counts = [0u8; 5];
     for _ in 0..3 {
         let work = root.join(ocrun_egress::pool::new_session_token());
         fs::create_dir_all(&work)
-            .map_err(|e| format!("could not create probe work folder: {e}"))?;
-        let mut cmd = Command::new(&binary);
-        cmd.args(["run", "--standalone", "--model"])
-            .arg(&config.probe_model)
+            .map_err(|error| format!("could not create probe work folder: {error}"))?;
+        let mut command = Command::new(binary);
+        command
+            .args(["run", "--standalone", "--model"])
+            .arg(model)
             .arg(PROBE_PROMPT)
             .current_dir(&work)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        engine_env(&mut cmd, &work);
-        set_proxy_env(&mut cmd, proxy.clone());
-        let usage = run_timed(&mut cmd, PROBE_TIMEOUT).unwrap_or(Usage::Unverified);
-        let idx = match usage {
-            Usage::Works => 0,
-            Usage::QuotaLimited => 1,
-            Usage::IpBlocked => 2,
-            Usage::NonIpRefusal => 3,
-            Usage::Unverified => 4,
+        engine_env(&mut command, &work);
+        set_proxy_env(&mut command, proxy.clone());
+        let process = run_timed_output(&mut command, PROBE_TIMEOUT).unwrap_or_default();
+        if is_missing_model_output(&process.text) {
+            return Ok((Usage::Unverified, true));
+        }
+        let usage = if process.timed_out {
+            Usage::Unverified
+        } else {
+            classify(process.status_ok, &process.text)
         };
-        counts[idx] += 1;
-        if usage != Usage::Unverified && counts[idx] >= 2 {
+        let index = usage_index(usage);
+        counts[index] += 1;
+        if usage != Usage::Unverified && counts[index] >= 2 {
             break;
         }
     }
-    let _ = fs::remove_dir_all(&root);
     let usage = [
         Usage::Works,
         Usage::QuotaLimited,
@@ -210,19 +244,43 @@ pub(crate) fn run_probe_with_proxy(
         Usage::NonIpRefusal,
     ]
     .into_iter()
-    .find(|u| {
-        let i = match u {
-            Usage::Works => 0,
-            Usage::QuotaLimited => 1,
-            Usage::IpBlocked => 2,
-            Usage::NonIpRefusal => 3,
-            Usage::Unverified => 4,
-        };
-        counts[i] >= 2
-    })
+    .find(|usage| counts[usage_index(*usage)] >= 2)
     .unwrap_or(Usage::Unverified);
-    let _ = base;
-    Ok((usage, String::new()))
+    Ok((usage, false))
+}
+
+fn usage_index(usage: Usage) -> usize {
+    match usage {
+        Usage::Works => 0,
+        Usage::QuotaLimited => 1,
+        Usage::IpBlocked => 2,
+        Usage::NonIpRefusal => 3,
+        Usage::Unverified => 4,
+    }
+}
+
+pub(crate) fn is_missing_model_output(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "model not found",
+        "model_not_found",
+        "modelnotfound",
+        "model was not found",
+        "unknown model",
+        "unknownmodel",
+        "model does not exist",
+        "model doesn't exist",
+        "no such model",
+        "no model named",
+        "model is unavailable",
+        "model unavailable",
+        "model not available",
+        "model has been retired",
+        "model retired",
+        "invalid model id",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
 }
 
 pub(crate) struct TempCleanup(PathBuf);
@@ -232,50 +290,67 @@ impl Drop for TempCleanup {
     }
 }
 
-pub(crate) fn run_timed(cmd: &mut Command, timeout: Duration) -> Result<Usage, String> {
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CapturedProcess {
+    pub(crate) status_ok: bool,
+    pub(crate) timed_out: bool,
+    pub(crate) text: String,
+}
+
+pub(crate) fn run_timed_output(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> Result<CapturedProcess, String> {
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("could not start OpenCode probe: {e}"))?;
+        .map_err(|error| format!("could not start OpenCode process: {error}"))?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let out_thread = stdout.map(|mut p| {
+    let out_thread = stdout.map(|mut pipe| {
         thread::spawn(move || {
-            let mut b = Vec::new();
-            let _ = p.read_to_end(&mut b);
-            b
+            let mut bytes = Vec::new();
+            let _ = pipe.read_to_end(&mut bytes);
+            bytes
         })
     });
-    let err_thread = stderr.map(|mut p| {
+    let err_thread = stderr.map(|mut pipe| {
         thread::spawn(move || {
-            let mut b = Vec::new();
-            let _ = p.read_to_end(&mut b);
-            b
+            let mut bytes = Vec::new();
+            let _ = pipe.read_to_end(&mut bytes);
+            bytes
         })
     });
-    let start = Instant::now();
-    let status = loop {
-        match child.try_wait().map_err(|e| e.to_string())? {
-            Some(status) => break Some(status),
-            None if start.elapsed() >= timeout => {
+    let started = Instant::now();
+    let (status, timed_out) = loop {
+        match child.try_wait().map_err(|error| error.to_string())? {
+            Some(status) => break (Some(status), false),
+            None if started.elapsed() >= timeout => {
                 let _ = child.kill();
-                let _ = child.wait();
-                break None;
+                let status = child.wait().ok();
+                break (status, true);
             }
-            None => thread::sleep(Duration::from_millis(100)),
+            None => thread::sleep(Duration::from_millis(50)),
         }
     };
     let mut text = String::new();
-    if let Some(t) = out_thread
-        && let Ok(b) = t.join()
+    if let Some(thread) = out_thread
+        && let Ok(bytes) = thread.join()
     {
-        text.push_str(&String::from_utf8_lossy(&b));
+        text.push_str(&String::from_utf8_lossy(&bytes));
     }
-    if let Some(t) = err_thread
-        && let Ok(b) = t.join()
+    if let Some(thread) = err_thread
+        && let Ok(bytes) = thread.join()
     {
-        text.push_str(&String::from_utf8_lossy(&b));
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&String::from_utf8_lossy(&bytes));
     }
-    Ok(classify(status.is_some_and(|s| s.success()), &text))
+    Ok(CapturedProcess {
+        status_ok: status.is_some_and(|status| status.success()),
+        timed_out,
+        text,
+    })
 }
 pub(crate) fn record_usage(base: &Path, config: &Config, usage: Usage) -> Result<(), String> {
     let Ok(ip) = trace_ip(config) else {

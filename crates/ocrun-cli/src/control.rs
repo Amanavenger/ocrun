@@ -164,8 +164,15 @@ pub(crate) fn start_control_with_listener(
                             Some(gateway) => run_probe_via_live_gateway(&base, &probe_config, gateway),
                             None => run_probe(&base, &probe_config),
                         };
-                        match probe.and_then(|(usage, _)| record_usage(&base, &probe_config, usage).map(|()| usage)) {
-                            Ok(usage) => json!({"ok":true,"verdict":usage.label()}),
+                        match probe.and_then(|(usage, used_model)| {
+                            record_usage(&base, &probe_config, usage)
+                                .map(|()| (usage, used_model))
+                        }) {
+                            Ok((usage, used_model)) => json!({
+                                "ok": true,
+                                "verdict": usage.label(),
+                                "model": if used_model.is_empty() { None } else { Some(used_model) },
+                            }),
                             Err(error) => json!({"ok":false,"error":error}),
                         }
                     },
@@ -241,15 +248,12 @@ pub(crate) fn ctl_request(_: &Path, _: Value) -> Result<Value, String> {
 pub(crate) fn ctl_request_with_timeout(_: &Path, _: Value, _: Duration) -> Result<Value, String> {
     Err("control socket requires Unix domain sockets".into())
 }
-pub(crate) fn probe(base: &Path, config: &Config) -> Result<Usage, String> {
-    probe_with_model(base, config, None)
-}
 
-pub(crate) fn probe_with_model(
+pub(crate) fn probe_with_model_report(
     base: &Path,
     config: &Config,
     model: Option<&str>,
-) -> Result<Usage, String> {
+) -> Result<(Usage, Option<String>), String> {
     let socket = base.join("ctl.sock");
     match ctl_request_with_timeout(
         &socket,
@@ -263,17 +267,18 @@ pub(crate) fn probe_with_model(
                     .unwrap_or("live probe failed")
                     .to_owned());
             }
-            usage_from_label(response["verdict"].as_str().unwrap_or(""))
-                .ok_or_else(|| "live probe returned an unknown verdict".into())
+            let usage = usage_from_label(response["verdict"].as_str().unwrap_or(""))
+                .ok_or_else(|| "live probe returned an unknown verdict".to_owned())?;
+            Ok((usage, response["model"].as_str().map(str::to_owned)))
         }
         Err(error) if error.starts_with("control socket unavailable:") => {
             let mut probe_config = config.clone();
             if let Some(model) = model {
                 probe_config.probe_model = model.to_owned();
             }
-            let (usage, _) = run_probe(base, &probe_config)?;
+            let (usage, used_model) = run_probe(base, &probe_config)?;
             record_usage(base, &probe_config, usage)?;
-            Ok(usage)
+            Ok((usage, (!used_model.is_empty()).then_some(used_model)))
         }
         Err(error) => Err(error),
     }

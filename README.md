@@ -63,6 +63,11 @@ ocrun tor [--port PORT] [--control-port PORT] [--password PASSWORD]
 ocrun wg <wireguard-config>
 ocrun status [--json]
 ocrun probe [--model MODEL | --set-model MODEL]
+ocrun models [--all] [--refresh] [--json]
+ocrun models keep|hide|show <MODEL_ID...>
+ocrun models tag <MODEL_ID> <LABEL>
+ocrun models reset
+ocrun bench [--models <ID,...> | --all-free] [--timeout SECS] [--json]
 ocrun rotate [--force] [--force-backend BACKEND]
 ocrun ledger [clear]
 ocrun repair
@@ -72,7 +77,7 @@ ocrun purge [--include-global]
 
 `ocrun proxy set` saves a proxy pool; credentials in configuration are kept private and redacted from status output. For a custom Usque config path, edit the `usqueConfig` value in `egress.json`; the default is `~/.local/share/ocrun/usque-config.json`. The session SOCKS listener binds only to loopback and uses an ephemeral port.
 
-Probe requests use the `probeModel` setting in `egress.json`, stored under `OCRUN_HOME` (by default `~/.local/share/ocrun/egress.json`). Use `ocrun probe --model MODEL` for a one-off override or `ocrun probe --set-model MODEL` to persist a new model identifier for probes and rotations. You can also edit the setting directly:
+Probe requests use the `probeModel` setting in `egress.json`, stored under `OCRUN_HOME` (by default `~/.local/share/ocrun/egress.json`). Use `ocrun probe --model MODEL` for a one-off override or `ocrun probe --set-model MODEL` to persist a new model identifier for probes and rotations. If OpenCode reports that the configured model is missing or retired, `ocrun` discovers the isolated free-model catalog and retries with an enabled free chat model, preferring reasoning- and tool-capable choices. The fallback model is reported to the caller. You can also edit the setting directly:
 
 ```json
 {
@@ -80,7 +85,13 @@ Probe requests use the `probeModel` setting in `egress.json`, stored under `OCRU
 }
 ```
 
+`ocrun models` lists the OpenCode provider catalog, filtering to zero-cost models by default; `--all` includes paid models and `--refresh` asks OpenCode to refresh its model cache. `keep`, `hide`, `show`, `tag`, and `reset` manage model visibility and display names under the isolated OpenCode config while preserving other providers and unrelated settings.
+
+`ocrun bench` runs three deterministic coding, strict-JSON, and logic checks against one or more models. With no model list, it benchmarks the configured free probe model when available; `--all-free` benchmarks every enabled free catalog model. Results include per-model score, latency, and quota/network status. Use `--timeout` to set the timeout in seconds per prompt.
+
 `ocrun purge` removes the isolated OpenCode free identity after saving a backup. `--include-global` explicitly opts into the legacy global OpenCode data directory; otherwise global OpenCode state is left untouched.
+
+Tagged `v*.*.*` releases are built for Apple Silicon macOS and x86_64 Linux. Download the archive and `SHA256SUMS.txt` from the [GitHub Releases](https://github.com/Amanavenger/ocrun/releases) page.
 
 ## License and attribution
 

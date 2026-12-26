@@ -10,6 +10,58 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 #[test]
+fn models_and_bench_cli_options_parse() {
+    let models = Cli::try_parse_from(["ocrun", "models", "--all", "--refresh", "--json"]).unwrap();
+    assert!(matches!(
+        models.command,
+        Some(Commands::Models {
+            all: true,
+            refresh: true,
+            json: true,
+            action: None,
+        })
+    ));
+
+    let keep = Cli::try_parse_from(["ocrun", "models", "keep", "one", "two"]).unwrap();
+    assert!(matches!(
+        keep.command,
+        Some(Commands::Models {
+            action: Some(ModelsAction::Keep { model_ids }),
+            ..
+        }) if model_ids == ["one", "two"]
+    ));
+
+    let bench = Cli::try_parse_from([
+        "ocrun",
+        "bench",
+        "--models",
+        "one,two",
+        "--timeout",
+        "17",
+        "--json",
+    ])
+    .unwrap();
+    assert!(matches!(
+        bench.command,
+        Some(Commands::Bench {
+            models: Some(models),
+            all_free: false,
+            timeout: 17,
+            json: true,
+        }) if models == "one,two"
+    ));
+}
+
+#[test]
+fn probe_missing_model_detector_matches_retirement_errors_only() {
+    assert!(is_missing_model_output(
+        "Error: model not found: opencode/retired"
+    ));
+    assert!(is_missing_model_output("The model has been retired"));
+    assert!(!is_missing_model_output("free usage limit reached"));
+}
+
+#[test]
 fn force_rotate_and_probe_model_options_parse() {
     let rotate = Cli::try_parse_from(["ocrun", "rotate", "--force"]).unwrap();
     assert!(matches!(
@@ -144,7 +196,9 @@ fn ctl_rotate_and_probe_are_forwarded_to_the_live_session() {
     rotate(&base, &mut config, None).unwrap();
     rotate_with_force(&base, &mut config, Some(Backend::Usque), true).unwrap();
     assert_eq!(
-        probe_with_model(&base, &config, Some("one-off-model")).unwrap(),
+        probe_with_model_report(&base, &config, Some("one-off-model"))
+            .unwrap()
+            .0,
         Usage::Works
     );
     server.join().unwrap();

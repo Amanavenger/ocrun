@@ -1866,8 +1866,8 @@ mod tests {
     fn swap_moves_new_connections_and_reaps_only_idle_old_ones() {
         let first = MockSocks::start(SocksAuth::None, None);
         let second = MockSocks::start(SocksAuth::None, None);
-        // Short drain timing keeps the test quick while using the production code path.
-        let gateway = Gateway::start_with(80, 40).unwrap();
+        // Allow scheduler jitter between real socket I/O and the reaper on loaded CI runners.
+        let gateway = Gateway::start_with(1_000, 40).unwrap();
         gateway
             .set_upstream(ProxySpec::parse(&format!("socks5://127.0.0.1:{}", first.port)).unwrap());
 

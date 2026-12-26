@@ -51,6 +51,26 @@ pub(crate) enum Commands {
         #[arg(long = "set-model", value_name = "MODEL", conflicts_with = "model")]
         set_model: Option<String>,
     },
+    Models {
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        refresh: bool,
+        #[arg(long)]
+        json: bool,
+        #[command(subcommand)]
+        action: Option<ModelsAction>,
+    },
+    Bench {
+        #[arg(long, value_name = "ID,...")]
+        models: Option<String>,
+        #[arg(long)]
+        all_free: bool,
+        #[arg(long, default_value_t = 30, value_name = "SECS")]
+        timeout: u64,
+        #[arg(long)]
+        json: bool,
+    },
     Backend {
         backend: Backend,
     },
@@ -87,6 +107,26 @@ pub(crate) enum Commands {
 pub(crate) struct RunArgs {
     #[arg(last = true, allow_hyphen_values = true)]
     pub(crate) args: Vec<String>,
+}
+#[derive(Clone, Subcommand)]
+pub(crate) enum ModelsAction {
+    Keep {
+        #[arg(required = true, value_name = "MODEL_ID")]
+        model_ids: Vec<String>,
+    },
+    Hide {
+        #[arg(required = true, value_name = "MODEL_ID")]
+        model_ids: Vec<String>,
+    },
+    Show {
+        #[arg(required = true, value_name = "MODEL_ID")]
+        model_ids: Vec<String>,
+    },
+    Tag {
+        model_id: String,
+        label: String,
+    },
+    Reset,
 }
 #[derive(Subcommand)]
 pub(crate) enum ProxyCommand {
