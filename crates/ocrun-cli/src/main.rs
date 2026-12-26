@@ -108,7 +108,8 @@ fn execute(cli: Cli) -> Result<(), String> {
             all_free,
             timeout,
             json,
-        } => bench_command(&base, &config, models, all_free, timeout, json),
+            verbose,
+        } => bench_command(&base, &config, models, all_free, timeout, json, verbose),
         Commands::Backend { backend } => {
             config.backend = backend;
             save_config(&base, &config)?;

@@ -32,14 +32,15 @@ const BENCH_PROMPTS: [BenchPrompt; 3] = [
 struct BenchPrompt {
     name: &'static str,
     text: &'static str,
-    grader: fn(&str) -> u8,
+    grader: fn(&str) -> bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct BenchGrade {
+struct BenchCheck {
     prompt: String,
-    score: u8,
+    passed: bool,
+    response: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -49,7 +50,7 @@ struct BenchResult {
     score: f64,
     latency_ms: u64,
     status: String,
-    grades: Vec<BenchGrade>,
+    checks: Vec<BenchCheck>,
 }
 
 struct BenchTempDir(PathBuf);
@@ -67,6 +68,7 @@ pub(crate) fn bench_command(
     all_free: bool,
     timeout_secs: u64,
     as_json: bool,
+    verbose: bool,
 ) -> Result<(), String> {
     if all_free && models.is_some() {
         return Err("--models cannot be combined with --all-free".into());
@@ -135,6 +137,9 @@ pub(crate) fn bench_command(
         );
     } else {
         print_results_table(&results);
+        if verbose {
+            print_check_responses(&results);
+        }
     }
     Ok(())
 }
@@ -162,7 +167,7 @@ fn bench_model(
     timeout: Duration,
     run_index: &mut u64,
 ) -> Result<BenchResult, String> {
-    let mut grades = Vec::with_capacity(BENCH_PROMPTS.len());
+    let mut checks = Vec::with_capacity(BENCH_PROMPTS.len());
     let mut status = "OK";
     let mut elapsed = Duration::ZERO;
     let mut attempted = 0u32;
@@ -176,7 +181,7 @@ fn bench_model(
 
         let mut command = Command::new(binary);
         command
-            .args(["run", "--standalone", "--model"])
+            .args(["run", "--standalone", "--format", "json", "--model"])
             .arg(model)
             .arg(prompt.text)
             .current_dir(&workdir)
@@ -190,16 +195,18 @@ fn bench_model(
         elapsed += started.elapsed();
         attempted += 1;
 
-        let (grade, run_status) = match outcome {
+        let (passed, response, run_status) = match outcome {
             Ok(process) => grade_process(prompt, process),
             Err(error) => (
-                0,
+                false,
+                error.clone(),
                 special_failure_status(classify(false, &error)).unwrap_or("Error"),
             ),
         };
-        grades.push(BenchGrade {
+        checks.push(BenchCheck {
             prompt: prompt.name.to_owned(),
-            score: grade,
+            passed,
+            response: truncate_snippet(&response),
         });
         if run_status != "OK" {
             status = merge_status(status, run_status);
@@ -209,11 +216,8 @@ fn bench_model(
         }
     }
 
-    let total_score = grades
-        .iter()
-        .map(|grade| u32::from(grade.score))
-        .sum::<u32>();
-    let score = f64::from(total_score) / BENCH_PROMPTS.len() as f64;
+    let passed_count = checks.iter().filter(|check| check.passed).count();
+    let score = 100.0 * passed_count as f64 / BENCH_PROMPTS.len() as f64;
     let latency_ms = if attempted == 0 {
         0
     } else {
@@ -224,22 +228,23 @@ fn bench_model(
         score,
         latency_ms,
         status: status.to_owned(),
-        grades,
+        checks,
     })
 }
 
-fn grade_process(prompt: BenchPrompt, process: CapturedProcess) -> (u8, &'static str) {
+fn grade_process(prompt: BenchPrompt, process: CapturedProcess) -> (bool, String, &'static str) {
     let classification = classify(process.status_ok, &process.text);
+    let response = extract_assistant_text(&process.text);
     if let Some(status) = special_failure_status(classification) {
-        return (0, status);
+        return (false, response, status);
     }
     if process.timed_out {
-        return (0, "Timeout");
+        return (false, response, "Timeout");
     }
     if !process.status_ok || classification == Usage::NonIpRefusal {
-        return (0, "Error");
+        return (false, response, "Error");
     }
-    ((prompt.grader)(&process.text), "OK")
+    ((prompt.grader)(&response), response, "OK")
 }
 
 fn special_failure_status(usage: Usage) -> Option<&'static str> {
@@ -305,59 +310,207 @@ fn print_results_table(results: &[BenchResult]) {
         .max()
         .unwrap_or(5)
         .max("Model".len());
+    let checks_width = "Checks".len().max(18);
     println!(
-        "{:<model_width$}  {:>7}  {:>12}  Status",
-        "Model", "Score", "Latency(ms)"
+        "{:<model_width$}  {:>7}  {:<checks_width$}  {:>12}  Status",
+        "Model", "Score", "Checks", "Latency(ms)"
     );
     println!(
-        "{:-<model_width$}  {:-<7}  {:-<12}  {:-<12}",
-        "", "", "", ""
+        "{:-<model_width$}  {:-<7}  {:-<checks_width$}  {:-<12}  {:-<12}",
+        "", "", "", "", ""
     );
     for result in results {
         println!(
-            "{:<model_width$}  {:>6.1}%  {:>12}  {}",
-            result.model, result.score, result.latency_ms, result.status
+            "{:<model_width$}  {:>6.1}%  {:<checks_width$}  {:>12}  {}",
+            result.model,
+            result.score,
+            checks_label(&result.checks),
+            result.latency_ms,
+            result.status
         );
     }
 }
 
-fn grade_bug_trace(output: &str) -> u8 {
-    if output.trim().eq_ignore_ascii_case("nan") {
-        100
-    } else {
-        0
+fn checks_label(checks: &[BenchCheck]) -> String {
+    let passed = checks.iter().filter(|check| check.passed).count();
+    let marks = BENCH_PROMPTS
+        .iter()
+        .map(|prompt| {
+            checks
+                .iter()
+                .find(|check| check.prompt == prompt.name)
+                .map_or("–", |check| if check.passed { "P" } else { "F" })
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    format!("{passed}/{} ({marks})", BENCH_PROMPTS.len())
+}
+
+fn print_check_responses(results: &[BenchResult]) {
+    for result in results {
+        println!("{}", result.model);
+        for check in &result.checks {
+            println!(
+                "  {}: {}",
+                check.prompt,
+                check.response.replace('\n', "\\n")
+            );
+        }
     }
 }
 
-fn grade_strict_json(output: &str) -> u8 {
-    let Ok(value) = serde_json::from_str::<Value>(output.trim()) else {
-        return 0;
+fn truncate_snippet(text: &str) -> String {
+    let mut snippet = text.chars().take(160).collect::<String>();
+    if text.chars().count() > 160 {
+        snippet.push('…');
+    }
+    snippet
+}
+
+fn extract_assistant_text(output: &str) -> String {
+    let clean = strip_ansi(output);
+    let mut saw_json_events = false;
+    let mut current_message = None::<String>;
+    let mut response = String::new();
+
+    for line in clean.lines() {
+        let Ok(event) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let Some(event_type) = event["type"].as_str() else {
+            continue;
+        };
+        saw_json_events = true;
+        if event_type != "text" {
+            continue;
+        }
+        let role = event["role"]
+            .as_str()
+            .or_else(|| event["message"]["role"].as_str());
+        if role.is_some_and(|role| role != "assistant") {
+            continue;
+        }
+        let part = &event["part"];
+        if part["type"].as_str().is_some_and(|kind| kind != "text") {
+            continue;
+        }
+        let Some(text) = part["text"].as_str().or_else(|| event["text"].as_str()) else {
+            continue;
+        };
+        let message_id = event["messageID"]
+            .as_str()
+            .or_else(|| part["messageID"].as_str())
+            .unwrap_or_default()
+            .to_owned();
+        if current_message.as_deref() != Some(message_id.as_str()) {
+            response.clear();
+            current_message = Some(message_id);
+        }
+        response.push_str(text);
+    }
+
+    if saw_json_events {
+        strip_ansi(&response).trim().to_owned()
+    } else {
+        strip_plain_cli_chrome(&clean)
+    }
+}
+
+fn strip_ansi(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character != '\u{1b}' {
+            output.push(character);
+            continue;
+        }
+        match chars.next() {
+            Some('[') => {
+                for code in chars.by_ref() {
+                    if ('@'..='~').contains(&code) {
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                while let Some(code) = chars.next() {
+                    if code == '\u{7}' {
+                        break;
+                    }
+                    if code == '\u{1b}' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            Some(_) | None => {}
+        }
+    }
+    output
+}
+
+fn strip_plain_cli_chrome(output: &str) -> String {
+    output
+        .lines()
+        .filter(|line| {
+            let line = line.trim();
+            !line.starts_with("Session ID:")
+                && !line.starts_with("Model:")
+                && !line.starts_with("To continue, run")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_owned()
+}
+
+fn strip_code_fence(output: &str) -> String {
+    let trimmed = output.trim();
+    if let Some(body) = trimmed.strip_prefix("```")
+        && let Some((_, body)) = body.split_once('\n')
+        && let Some(body) = body.trim_end().strip_suffix("```")
+    {
+        return body.trim().to_owned();
+    }
+    trimmed.trim_matches('`').trim().to_owned()
+}
+
+fn final_answer_line(output: &str) -> String {
+    let body = strip_code_fence(&strip_ansi(output));
+    body.lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default()
+        .trim_matches('`')
+        .trim()
+        .to_owned()
+}
+
+fn grade_bug_trace(output: &str) -> bool {
+    final_answer_line(output).eq_ignore_ascii_case("NaN")
+}
+
+fn grade_strict_json(output: &str) -> bool {
+    let body = strip_code_fence(&strip_ansi(output));
+    let Ok(value) = serde_json::from_str::<Value>(body.trim()) else {
+        return false;
     };
     let Some(object) = value.as_object() else {
-        return 30;
+        return false;
     };
-    let mut score = 30;
-    if object.len() == 2 && object.contains_key("answer") && object.contains_key("valid") {
-        score += 20;
-    }
-    if object.get("answer") == Some(&json!(42)) {
-        score += 25;
-    }
-    if object.get("valid") == Some(&Value::Bool(true)) {
-        score += 25;
-    }
-    score
+    object.len() == 2
+        && object.get("answer") == Some(&json!(42))
+        && object.get("valid") == Some(&Value::Bool(true))
 }
 
-fn grade_logic(output: &str) -> u8 {
-    let answer = output
-        .trim()
-        .trim_matches(|character: char| !character.is_ascii_alphanumeric());
-    if answer.eq_ignore_ascii_case("no") {
-        100
-    } else {
-        0
-    }
+fn grade_logic(output: &str) -> bool {
+    let answer = final_answer_line(output);
+    let normalized = answer
+        .chars()
+        .filter(|character| !character.is_whitespace() && !character.is_ascii_punctuation())
+        .collect::<String>();
+    normalized.eq_ignore_ascii_case("NO")
 }
 
 #[cfg(test)]
@@ -370,34 +523,78 @@ mod tests {
             score,
             latency_ms,
             status: "OK".into(),
-            grades: Vec::new(),
+            checks: Vec::new(),
         }
     }
 
     #[test]
-    fn bug_trace_grader_requires_the_exact_traced_stdout() {
-        assert_eq!(grade_bug_trace("NaN"), 100);
-        assert_eq!(grade_bug_trace(" NaN\n"), 100);
-        assert_eq!(grade_bug_trace("NaN due to an off-by-one bug"), 0);
-        assert_eq!(grade_bug_trace("11"), 0);
+    fn bug_trace_grader_accepts_only_the_final_expected_output_line() {
+        assert!(grade_bug_trace("NaN"));
+        assert!(grade_bug_trace(" ```text\nNaN\n``` "));
+        assert!(grade_bug_trace("`NaN`"));
+        assert!(!grade_bug_trace("NaN due to an off-by-one bug"));
+        assert!(!grade_bug_trace("11"));
     }
 
     #[test]
-    fn strict_json_grader_requires_unwrapped_json_and_expected_fields() {
-        assert_eq!(grade_strict_json("{\"answer\":42,\"valid\":true}"), 100);
-        assert_eq!(
-            grade_strict_json("```json\n{\"answer\":42,\"valid\":true}\n```"),
-            0
-        );
-        assert_eq!(grade_strict_json("{\"answer\":41,\"valid\":true}"), 75);
+    fn strict_json_grader_accepts_raw_or_fenced_exact_schema() {
+        assert!(grade_strict_json("{\"answer\":42,\"valid\":true}"));
+        assert!(grade_strict_json(
+            "```json\n{\"answer\":42,\"valid\":true}\n```"
+        ));
+        assert!(!grade_strict_json("{\"answer\":41,\"valid\":true}"));
+        assert!(!grade_strict_json(
+            "{\"answer\":42,\"valid\":true,\"extra\":false}"
+        ));
+        assert!(!grade_strict_json("not json"));
     }
 
     #[test]
-    fn logic_grader_accepts_only_the_expected_single_word() {
-        assert_eq!(grade_logic("NO"), 100);
-        assert_eq!(grade_logic("No."), 100);
-        assert_eq!(grade_logic("No, because glips are norks."), 0);
-        assert_eq!(grade_logic("YES"), 0);
+    fn logic_grader_normalizes_the_final_answer_line() {
+        assert!(grade_logic("NO"));
+        assert!(grade_logic("Reasoning omitted\n  nO?!  "));
+        assert!(!grade_logic("No, because glips are norks."));
+        assert!(!grade_logic("YES"));
+    }
+
+    #[test]
+    fn captured_json_events_extract_only_final_assistant_text_and_strip_ansi() {
+        let captured = r#"{"type":"step_start","messageID":"intermediate"}
+{"type":"reasoning","part":{"type":"reasoning","text":"ignore this"}}
+{"type":"text","messageID":"intermediate","part":{"type":"text","text":"wrong"}}
+{"type":"step_start","messageID":"final"}
+{"type":"text","messageID":"final","part":{"type":"text","text":"\u001b[32mNa"}}
+{"type":"text","messageID":"final","part":{"type":"text","text":"N\u001b[0m"}}
+{"type":"tool","part":{"type":"tool","text":"ignore this too"}}
+{"type":"step_finish","reason":"stop"}"#;
+        let answer = extract_assistant_text(captured);
+        assert_eq!(answer, "NaN");
+        assert!(grade_bug_trace(&answer));
+    }
+
+    #[test]
+    fn plain_captured_output_strips_ansi_and_known_cli_chrome() {
+        let captured = "Session ID: hidden\n\u{1b}[32mNO.\u{1b}[0m\nTo continue, run something";
+        assert_eq!(extract_assistant_text(captured), "NO.");
+        assert!(grade_logic(&extract_assistant_text(captured)));
+    }
+
+    #[test]
+    fn json_result_contains_check_pass_and_response_snippet() {
+        let result = BenchResult {
+            model: "opencode/example".into(),
+            score: 100.0,
+            latency_ms: 12,
+            status: "OK".into(),
+            checks: vec![BenchCheck {
+                prompt: "Bug/trace".into(),
+                passed: true,
+                response: "NaN".into(),
+            }],
+        };
+        let value = serde_json::to_value(result).unwrap();
+        assert_eq!(value["checks"][0]["passed"], true);
+        assert_eq!(value["checks"][0]["response"], "NaN");
     }
 
     #[test]

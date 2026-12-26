@@ -874,31 +874,30 @@ fn reset_model_overrides(base: &Path) -> Result<(), String> {
 }
 
 fn print_models_table(models: &[CatalogModel]) {
-    let headers = [
-        "Model ID",
-        "Display Name / Tag",
-        "Reasoning",
-        "Tools",
-        "Context",
-        "Output",
-        "Status",
-    ];
+    let metadata_columns = model_metadata_columns(models);
+    let mut headers = vec!["Model ID".to_owned(), "Display Name / Tag".to_owned()];
+    headers.extend(metadata_columns.iter().map(|column| (*column).to_owned()));
+    headers.push("Status".to_owned());
     let rows = models
         .iter()
         .map(|model| {
-            [
+            let mut row = vec![
                 model.id.clone(),
                 model.display_name.clone().unwrap_or_else(|| "—".into()),
-                bool_label(model.reasoning),
-                bool_label(model.tool_call),
-                limit_label(model.context),
-                limit_label(model.output),
-                if model.is_enabled() {
-                    "visible".into()
-                } else {
-                    "hidden".into()
-                },
-            ]
+            ];
+            row.extend(metadata_columns.iter().map(|column| match *column {
+                "Reasoning" => bool_label(model.reasoning),
+                "Tools" => bool_label(model.tool_call),
+                "Context" => limit_label(model.context),
+                "Output" => limit_label(model.output),
+                _ => unreachable!("metadata column list is static"),
+            }));
+            row.push(if model.is_enabled() {
+                "visible".into()
+            } else {
+                "hidden".into()
+            });
+            row
         })
         .collect::<Vec<_>>();
     let widths = (0..headers.len())
@@ -910,7 +909,7 @@ fn print_models_table(models: &[CatalogModel]) {
                 .unwrap_or(0)
         })
         .collect::<Vec<_>>();
-    print_row(&headers.map(str::to_owned), &widths);
+    print_row(&headers, &widths);
     print_row(
         &widths
             .iter()
@@ -921,6 +920,27 @@ fn print_models_table(models: &[CatalogModel]) {
     for row in rows {
         print_row(&row, &widths);
     }
+}
+
+fn model_metadata_columns(models: &[CatalogModel]) -> Vec<&'static str> {
+    [
+        (
+            "Reasoning",
+            models.iter().any(|model| model.reasoning.is_some()),
+        ),
+        (
+            "Tools",
+            models.iter().any(|model| model.tool_call.is_some()),
+        ),
+        (
+            "Context",
+            models.iter().any(|model| model.context.is_some()),
+        ),
+        ("Output", models.iter().any(|model| model.output.is_some())),
+    ]
+    .into_iter()
+    .filter_map(|(column, available)| available.then_some(column))
+    .collect()
 }
 
 fn print_row(row: &[String], widths: &[usize]) {
@@ -1173,5 +1193,20 @@ other/paid-chat
             "Keep me"
         );
         let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn table_hides_metadata_columns_when_catalog_values_are_all_unknown() {
+        let unknown = CatalogModel {
+            id: "opencode/free-chat".into(),
+            ..CatalogModel::default()
+        };
+        assert!(model_metadata_columns(std::slice::from_ref(&unknown)).is_empty());
+
+        let partial = CatalogModel {
+            reasoning: Some(true),
+            ..unknown
+        };
+        assert_eq!(model_metadata_columns(&[partial]), vec!["Reasoning"]);
     }
 }

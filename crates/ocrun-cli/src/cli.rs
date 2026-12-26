@@ -70,6 +70,8 @@ pub(crate) enum Commands {
         timeout: u64,
         #[arg(long)]
         json: bool,
+        #[arg(long)]
+        verbose: bool,
     },
     Backend {
         backend: Backend,

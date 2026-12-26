@@ -48,6 +48,7 @@ fn models_and_bench_cli_options_parse() {
             all_free: false,
             timeout: 17,
             json: true,
+            verbose: false,
         }) if models == "one,two"
     ));
 }
