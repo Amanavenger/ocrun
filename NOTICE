@@ -1,0 +1,8 @@
+Third-party attribution
+
+Portions of `crates/net-trust` and `crates/ocrun-egress` are adapted from these MIT-licensed projects:
+
+- anomalyco/opencode-rune — https://github.com/anomalyco/opencode-rune
+- DiyonGamage/Wazi-Code — https://github.com/DiyonGamage/Wazi-Code
+
+The projects above retain their respective upstream attribution and license terms.

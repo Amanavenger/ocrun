@@ -64,11 +64,15 @@ struct State {
 
 impl State {
     fn lock_route(&self) -> std::sync::MutexGuard<'_, RouteState> {
-        self.route.lock().unwrap_or_else(|poison| poison.into_inner())
+        self.route
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 
     fn lock_conns(&self) -> std::sync::MutexGuard<'_, HashMap<u64, ConnHandle>> {
-        self.conns.lock().unwrap_or_else(|poison| poison.into_inner())
+        self.conns
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 
     fn current_generation(&self) -> u64 {
@@ -80,8 +84,13 @@ impl State {
     /// the caller must abort and drop the remote socket.
     fn attach_remote(&self, id: u64, remote: TcpStream) -> bool {
         let conns = self.lock_conns();
-        let Some(handle) = conns.get(&id) else { return false };
-        *handle.remote.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(remote);
+        let Some(handle) = conns.get(&id) else {
+            return false;
+        };
+        *handle
+            .remote
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(remote);
         true
     }
 }
@@ -107,7 +116,11 @@ impl Gateway {
             .local_addr()
             .map_err(|err| format!("could not read the local egress gateway address: {err}"))?;
         let state = Arc::new(State {
-            route: Mutex::new(RouteState { generation: 0, upstream: None, direct: false }),
+            route: Mutex::new(RouteState {
+                generation: 0,
+                upstream: None,
+                direct: false,
+            }),
             conns: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
         });
@@ -122,7 +135,9 @@ impl Gateway {
                     match listener.accept() {
                         Ok((_stream, _)) if accept_stop.load(Ordering::Acquire) => break,
                         Ok((stream, _)) => {
-                            if accept_stop.load(Ordering::Acquire) { break; }
+                            if accept_stop.load(Ordering::Acquire) {
+                                break;
+                            }
                             // Keep each accepted client on blocking I/O, independent of platform defaults.
                             let _ = stream.set_nonblocking(false);
                             let _ = stream.set_nodelay(true);
@@ -134,7 +149,8 @@ impl Gateway {
                             let _ = thread::Builder::new()
                                 .name("ocrun-egress-gateway-conn".into())
                                 .spawn(move || {
-                                    let _ = handle_client(stream, state, generation, upstream, direct);
+                                    let _ =
+                                        handle_client(stream, state, generation, upstream, direct);
                                 });
                         }
                         Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -157,7 +173,12 @@ impl Gateway {
             })
             .map_err(|err| format!("could not start the local egress gateway reaper: {err}"))?;
 
-        Ok(Self { port: local.port(), local, state, stop })
+        Ok(Self {
+            port: local.port(),
+            local,
+            state,
+            stop,
+        })
     }
 
     /// The loopback port the gateway listens on. The engine env points here and never changes
@@ -181,7 +202,11 @@ impl Gateway {
 
     /// The active upstream with credentials redacted, if one is set.
     pub fn upstream_redacted(&self) -> Option<String> {
-        self.state.lock_route().upstream.as_ref().map(ProxySpec::redacted)
+        self.state
+            .lock_route()
+            .upstream
+            .as_ref()
+            .map(ProxySpec::redacted)
     }
 
     /// Makes `spec` the upstream for new connections and returns the new generation. Existing
@@ -230,7 +255,10 @@ impl Gateway {
     pub fn old_connection_count(&self) -> usize {
         let current = self.state.current_generation();
         let conns = self.state.lock_conns();
-        conns.values().filter(|handle| handle.generation != current).count()
+        conns
+            .values()
+            .filter(|handle| handle.generation != current)
+            .count()
     }
 
     /// Total number of live tracked connections.
@@ -312,7 +340,10 @@ fn now_ms() -> u64 {
 /// An upstream socket, optionally wrapped in TLS (for `https://` HTTP proxies).
 enum Remote {
     Plain(TcpStream),
-    Tls { conn: Box<rustls::ClientConnection>, tcp: TcpStream },
+    Tls {
+        conn: Box<rustls::ClientConnection>,
+        tcp: TcpStream,
+    },
 }
 
 impl Remote {
@@ -332,8 +363,9 @@ impl Remote {
 
     fn read_head(&mut self) -> HeadResult {
         match self {
-            Remote::Plain(tcp) => read_head(tcp)
-                .map_err(|err| format!("the upstream proxy connection failed while reading its reply: {err}")),
+            Remote::Plain(tcp) => read_head(tcp).map_err(|err| {
+                format!("the upstream proxy connection failed while reading its reply: {err}")
+            }),
             Remote::Tls { conn, tcp } => tls_read_head(conn, tcp),
         }
     }
@@ -357,7 +389,9 @@ fn handle_client(
     let _ = client.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
     let conn_id = state.next_id.fetch_add(1, Ordering::Relaxed);
     let activity = Arc::new(AtomicU64::new(now_ms()));
-    let Ok(client_shutdown) = client.try_clone() else { return Ok(()) };
+    let Ok(client_shutdown) = client.try_clone() else {
+        return Ok(());
+    };
     state.lock_conns().insert(
         conn_id,
         ConnHandle {
@@ -367,13 +401,23 @@ fn handle_client(
             remote: Mutex::new(None),
         },
     );
-    let _guard = ConnGuard { state: &state, id: conn_id };
+    let _guard = ConnGuard {
+        state: &state,
+        id: conn_id,
+    };
 
     if upstream.is_none() && !direct {
-        let _ = write_error(&mut client, 503, "Service Unavailable", "no egress route is active");
+        let _ = write_error(
+            &mut client,
+            503,
+            "Service Unavailable",
+            "no egress route is active",
+        );
         return Ok(());
     }
-    let Some((head, rest)) = read_head(&mut client)? else { return Ok(()) };
+    let Some((head, rest)) = read_head(&mut client)? else {
+        return Ok(());
+    };
     let head_text = String::from_utf8_lossy(&head);
     let mut lines = head_text.split("\r\n");
     let request_line = lines.next().unwrap_or("");
@@ -389,10 +433,19 @@ fn handle_client(
         if line.is_empty() {
             continue;
         }
-        let name = line.split(':').next().unwrap_or("").trim().to_ascii_lowercase();
+        let name = line
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
         if matches!(
             name.as_str(),
-            "proxy-connection" | "proxy-authorization" | "proxy-authenticate" | "connection" | "keep-alive"
+            "proxy-connection"
+                | "proxy-authorization"
+                | "proxy-authenticate"
+                | "connection"
+                | "keep-alive"
         ) {
             continue;
         }
@@ -402,21 +455,40 @@ fn handle_client(
 
     if method.eq_ignore_ascii_case("CONNECT") {
         let Some((host, port)) = parse_host_port(target, 443) else {
-            return write_error(&mut client, 400, "Bad Request", "CONNECT target must be host:port");
+            return write_error(
+                &mut client,
+                400,
+                "Bad Request",
+                "CONNECT target must be host:port",
+            );
         };
-        let tunnel = match if direct { connect_tcp(&host, port).map(|tcp| Tunnel { remote: Remote::Plain(tcp), preloaded: Vec::new() }) } else { open_connect_tunnel(upstream.as_ref().expect("upstream route"), &host, port) } {
+        let tunnel = match if direct {
+            connect_tcp(&host, port).map(|tcp| Tunnel {
+                remote: Remote::Plain(tcp),
+                preloaded: Vec::new(),
+            })
+        } else {
+            open_connect_tunnel(upstream.as_ref().expect("upstream route"), &host, port)
+        } {
             Ok(tunnel) => tunnel,
             Err(reason) => return write_error(&mut client, 502, "Bad Gateway", &reason),
         };
         let Some(clone) = tunnel.remote.shutdown_clone() else {
-            return write_error(&mut client, 502, "Bad Gateway", "the upstream connection could not be tracked");
+            return write_error(
+                &mut client,
+                502,
+                "Bad Gateway",
+                "the upstream connection could not be tracked",
+            );
         };
         if !state.attach_remote(conn_id, clone) {
             return Ok(());
         }
         let _ = client.set_read_timeout(None);
         let _ = client.set_write_timeout(None);
-        client.write_all(b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: ocrun-egress-gateway\r\n\r\n")?;
+        client.write_all(
+            b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: ocrun-egress-gateway\r\n\r\n",
+        )?;
         relay(client, tunnel, rest, &activity);
         return Ok(());
     }
@@ -429,7 +501,14 @@ fn handle_client(
             "plain HTTP proxy requests must use an absolute http:// URL",
         );
     };
-    let mut tunnel = match if direct { connect_tcp(&host, port).map(|tcp| Tunnel { remote: Remote::Plain(tcp), preloaded: Vec::new() }) } else { open_http_request(upstream.as_ref().expect("upstream route"), &host, port) } {
+    let mut tunnel = match if direct {
+        connect_tcp(&host, port).map(|tcp| Tunnel {
+            remote: Remote::Plain(tcp),
+            preloaded: Vec::new(),
+        })
+    } else {
+        open_http_request(upstream.as_ref().expect("upstream route"), &host, port)
+    } {
         Ok(tunnel) => tunnel,
         Err(reason) => return write_error(&mut client, 502, "Bad Gateway", &reason),
     };
@@ -442,11 +521,25 @@ fn handle_client(
             .unwrap_or_default();
         format!("{method} {absolute} {version}\r\n{filtered}{auth}Connection: close\r\n\r\n")
     };
-    if let Err(err) = tunnel.remote.write_all(request.as_bytes()).and_then(|()| tunnel.remote.write_all(&rest)) {
-        return write_error(&mut client, 502, "Bad Gateway", &format!("could not send the request upstream: {err}"));
+    if let Err(err) = tunnel
+        .remote
+        .write_all(request.as_bytes())
+        .and_then(|()| tunnel.remote.write_all(&rest))
+    {
+        return write_error(
+            &mut client,
+            502,
+            "Bad Gateway",
+            &format!("could not send the request upstream: {err}"),
+        );
     }
     let Some(clone) = tunnel.remote.shutdown_clone() else {
-        return write_error(&mut client, 502, "Bad Gateway", "the upstream connection could not be tracked");
+        return write_error(
+            &mut client,
+            502,
+            "Bad Gateway",
+            "the upstream connection could not be tracked",
+        );
     };
     if !state.attach_remote(conn_id, clone) {
         return Ok(());
@@ -459,7 +552,10 @@ fn handle_client(
 
 fn open_connect_tunnel(upstream: &ProxySpec, host: &str, port: u16) -> Result<Tunnel, String> {
     if upstream.is_socks() {
-        return Ok(Tunnel { remote: Remote::Plain(socks_connect(upstream, host, port)?), preloaded: Vec::new() });
+        return Ok(Tunnel {
+            remote: Remote::Plain(socks_connect(upstream, host, port)?),
+            preloaded: Vec::new(),
+        });
     }
     let mut remote = open_proxy_transport(upstream)?;
     let authority = format_authority(host, port);
@@ -468,11 +564,13 @@ fn open_connect_tunnel(upstream: &ProxySpec, host: &str, port: u16) -> Result<Tu
         request.push_str(&format!("Proxy-Authorization: {value}\r\n"));
     }
     request.push_str("Proxy-Connection: keep-alive\r\n\r\n");
-    remote
-        .write_all(request.as_bytes())
-        .map_err(|err| format!("the upstream HTTP proxy connection failed while sending CONNECT: {err}"))?;
+    remote.write_all(request.as_bytes()).map_err(|err| {
+        format!("the upstream HTTP proxy connection failed while sending CONNECT: {err}")
+    })?;
     let Some((head, rest)) = remote.read_head()? else {
-        return Err("the upstream HTTP proxy closed the connection before answering CONNECT".into());
+        return Err(
+            "the upstream HTTP proxy closed the connection before answering CONNECT".into(),
+        );
     };
     let status_line = String::from_utf8_lossy(&head);
     let status_line = status_line.lines().next().unwrap_or("");
@@ -484,14 +582,23 @@ fn open_connect_tunnel(upstream: &ProxySpec, host: &str, port: u16) -> Result<Tu
             canonical_status_reason(code)
         ));
     }
-    Ok(Tunnel { remote, preloaded: rest })
+    Ok(Tunnel {
+        remote,
+        preloaded: rest,
+    })
 }
 
 fn open_http_request(upstream: &ProxySpec, host: &str, port: u16) -> Result<Tunnel, String> {
     if upstream.is_socks() {
-        return Ok(Tunnel { remote: Remote::Plain(socks_connect(upstream, host, port)?), preloaded: Vec::new() });
+        return Ok(Tunnel {
+            remote: Remote::Plain(socks_connect(upstream, host, port)?),
+            preloaded: Vec::new(),
+        });
     }
-    Ok(Tunnel { remote: open_proxy_transport(upstream)?, preloaded: Vec::new() })
+    Ok(Tunnel {
+        remote: open_proxy_transport(upstream)?,
+        preloaded: Vec::new(),
+    })
 }
 
 fn open_proxy_transport(spec: &ProxySpec) -> Result<Remote, String> {
@@ -502,7 +609,10 @@ fn open_proxy_transport(spec: &ProxySpec) -> Result<Remote, String> {
         ProxyScheme::Http => Ok(Remote::Plain(tcp)),
         ProxyScheme::Https => {
             let (conn, tcp) = tls_handshake(tcp, &spec.host)?;
-            Ok(Remote::Tls { conn: Box::new(conn), tcp })
+            Ok(Remote::Tls {
+                conn: Box::new(conn),
+                tcp,
+            })
         }
         ProxyScheme::Socks5 | ProxyScheme::Socks5h => {
             Err("internal error: a SOCKS proxy is not an HTTP transport".into())
@@ -528,7 +638,9 @@ fn connect_tcp(host: &str, port: u16) -> Result<TcpStream, String> {
             Err(err) => last_error = format!("{addr}: {err}"),
         }
     }
-    Err(format!("could not connect to the proxy at {host}:{port} ({last_error})"))
+    Err(format!(
+        "could not connect to the proxy at {host}:{port} ({last_error})"
+    ))
 }
 
 fn format_authority(host: &str, port: u16) -> String {
@@ -540,7 +652,11 @@ fn format_authority(host: &str, port: u16) -> String {
 }
 
 fn absolute_http_url(host: &str, port: u16, origin: &str) -> String {
-    let host = if host.contains(':') { format!("[{host}]") } else { host.to_owned() };
+    let host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
     if port == 80 {
         format!("http://{host}{origin}")
     } else {
@@ -564,8 +680,16 @@ fn base64_encode(bytes: &[u8]) -> String {
         let triple = (a << 16) | (b << 8) | c;
         out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
         out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
-        out.push(if chunk.len() > 1 { TABLE[((triple >> 6) & 0x3f) as usize] as char } else { '=' });
-        out.push(if chunk.len() > 2 { TABLE[(triple & 0x3f) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3f) as usize] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -596,7 +720,10 @@ fn canonical_status_reason(code: u16) -> &'static str {
     }
 }
 
-fn tls_handshake(mut tcp: TcpStream, host: &str) -> Result<(rustls::ClientConnection, TcpStream), String> {
+fn tls_handshake(
+    mut tcp: TcpStream,
+    host: &str,
+) -> Result<(rustls::ClientConnection, TcpStream), String> {
     let config = net_trust::rustls_client_config()
         .ok_or_else(|| "TLS support is not available in this build".to_owned())?;
     let server_name = rustls::pki_types::ServerName::try_from(host.to_owned())
@@ -606,17 +733,24 @@ fn tls_handshake(mut tcp: TcpStream, host: &str) -> Result<(rustls::ClientConnec
     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     while conn.is_handshaking() {
         if Instant::now() >= deadline {
-            return Err(format!("the TLS handshake with the HTTPS proxy at {host} timed out"));
+            return Err(format!(
+                "the TLS handshake with the HTTPS proxy at {host} timed out"
+            ));
         }
-        conn.complete_io(&mut tcp)
-            .map_err(|err| format!("the TLS handshake with the HTTPS proxy at {host} failed: {err}"))?;
+        conn.complete_io(&mut tcp).map_err(|err| {
+            format!("the TLS handshake with the HTTPS proxy at {host} failed: {err}")
+        })?;
     }
     Ok((conn, tcp))
 }
 
 /// Blocking read from a TLS connection. Returns `Ok(0)` only for a clean close (or truncated
 /// stream surfaced as an error by rustls).
-fn tls_read(conn: &mut rustls::ClientConnection, tcp: &mut TcpStream, buf: &mut [u8]) -> io::Result<usize> {
+fn tls_read(
+    conn: &mut rustls::ClientConnection,
+    tcp: &mut TcpStream,
+    buf: &mut [u8],
+) -> io::Result<usize> {
     loop {
         match conn.reader().read(buf) {
             Ok(n) => return Ok(n),
@@ -640,7 +774,10 @@ fn tls_write_all(
     while !data.is_empty() {
         let written = conn.writer().write(data)?;
         if written == 0 {
-            return Err(io::Error::new(io::ErrorKind::WriteZero, "the TLS writer accepted no data"));
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "the TLS writer accepted no data",
+            ));
         }
         data = &data[written..];
         tls_flush_blocking(conn, tcp)?;
@@ -652,16 +789,16 @@ fn tls_flush_blocking(conn: &mut rustls::ClientConnection, tcp: &mut TcpStream) 
     while conn.wants_write() {
         let written = conn.write_tls(tcp)?;
         if written == 0 {
-            return Err(io::Error::new(io::ErrorKind::WriteZero, "the TLS socket accepted no data"));
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "the TLS socket accepted no data",
+            ));
         }
     }
     tcp.flush()
 }
 
-fn tls_read_head(
-    conn: &mut rustls::ClientConnection,
-    tcp: &mut TcpStream,
-) -> HeadResult {
+fn tls_read_head(conn: &mut rustls::ClientConnection, tcp: &mut TcpStream) -> HeadResult {
     let mut buf: Vec<u8> = Vec::with_capacity(1024);
     let mut chunk = [0u8; 4096];
     loop {
@@ -677,7 +814,9 @@ fn tls_read_head(
             Ok(0) => return Ok(None),
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
             Err(err) => {
-                return Err(format!("the HTTPS proxy connection failed while reading its reply: {err}"));
+                return Err(format!(
+                    "the HTTPS proxy connection failed while reading its reply: {err}"
+                ));
             }
         }
     }
@@ -685,8 +824,17 @@ fn tls_read_head(
 
 fn relay(client: TcpStream, tunnel: Tunnel, client_preloaded: Vec<u8>, activity: &Arc<AtomicU64>) {
     match tunnel.remote {
-        Remote::Plain(remote) => relay_plain(client, remote, tunnel.preloaded, client_preloaded, activity),
-        Remote::Tls { conn, tcp } => relay_tls(client, *conn, tcp, tunnel.preloaded, client_preloaded, activity),
+        Remote::Plain(remote) => {
+            relay_plain(client, remote, tunnel.preloaded, client_preloaded, activity)
+        }
+        Remote::Tls { conn, tcp } => relay_tls(
+            client,
+            *conn,
+            tcp,
+            tunnel.preloaded,
+            client_preloaded,
+            activity,
+        ),
     }
 }
 
@@ -704,22 +852,29 @@ fn relay_plain(
     let _ = remote.set_read_timeout(Some(RELAY_IDLE_TIMEOUT));
     let _ = remote.set_write_timeout(Some(RELAY_IDLE_TIMEOUT));
     if !remote_preloaded.is_empty() {
-        let Ok(mut client_write) = client.try_clone() else { return };
+        let Ok(mut client_write) = client.try_clone() else {
+            return;
+        };
         if client_write.write_all(&remote_preloaded).is_err() {
             return;
         }
         touch(activity);
     }
     if !client_preloaded.is_empty() {
-        let Ok(mut remote_write) = remote.try_clone() else { return };
+        let Ok(mut remote_write) = remote.try_clone() else {
+            return;
+        };
         if remote_write.write_all(&client_preloaded).is_err() {
             return;
         }
         touch(activity);
     }
-    let (Ok(mut client_read), Ok(mut remote_write), Ok(mut client_write), Ok(mut remote_read)) =
-        (client.try_clone(), remote.try_clone(), client.try_clone(), remote.try_clone())
-    else {
+    let (Ok(mut client_read), Ok(mut remote_write), Ok(mut client_write), Ok(mut remote_read)) = (
+        client.try_clone(),
+        remote.try_clone(),
+        client.try_clone(),
+        remote.try_clone(),
+    ) else {
         return;
     };
     let up_activity = Arc::clone(activity);
@@ -769,13 +924,21 @@ fn flush_tls_nonblocking(conn: &mut rustls::ClientConnection, tcp: &mut TcpStrea
             Ok(0) => return Pump::Broken,
             Ok(_) => progress = true,
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                return if progress { Pump::Progress } else { Pump::Blocked };
+                return if progress {
+                    Pump::Progress
+                } else {
+                    Pump::Blocked
+                };
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => return Pump::Broken,
         }
     }
-    if progress { Pump::Progress } else { Pump::Blocked }
+    if progress {
+        Pump::Progress
+    } else {
+        Pump::Blocked
+    }
 }
 
 /// Relays a connection whose remote side is a TLS stream to an HTTPS proxy. Both sockets are
@@ -907,7 +1070,12 @@ fn relay_tls(
                     }
                 }
             }
-            if !tls_broken && !remote_closed && !remote_eof && conn.wants_read() && to_client.len() < PUMP_BUFFER {
+            if !tls_broken
+                && !remote_closed
+                && !remote_eof
+                && conn.wants_read()
+                && to_client.len() < PUMP_BUFFER
+            {
                 match conn.read_tls(&mut tcp) {
                     Ok(0) => remote_eof = true,
                     Ok(_) => {
@@ -975,7 +1143,10 @@ fn read_head(stream: &mut TcpStream) -> io::Result<Option<(Vec<u8>, Vec<u8>)>> {
             return Ok(Some((buf, rest)));
         }
         if buf.len() > MAX_HEAD {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "message head too large"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "message head too large",
+            ));
         }
         match stream.read(&mut chunk) {
             Ok(0) => return Ok(None),
@@ -1000,7 +1171,12 @@ fn write_error(client: &mut TcpStream, code: u16, reason: &str, message: &str) -
     write_plain_error(client, code, reason, clean)
 }
 
-fn write_plain_error(client: &mut TcpStream, code: u16, reason: &str, clean: &str) -> io::Result<()> {
+fn write_plain_error(
+    client: &mut TcpStream,
+    code: u16,
+    reason: &str,
+    clean: &str,
+) -> io::Result<()> {
     let _ = client.set_write_timeout(Some(Duration::from_secs(5)));
     write!(
         client,
@@ -1039,7 +1215,10 @@ fn socks_connect(upstream: &ProxySpec, host: &str, port: u16) -> Result<TcpStrea
         .map_err(|err| format!("the SOCKS5 proxy failed during greeting: {err}"))?;
     let choice = read_exact(&mut stream, 2, "reading the authentication choice")?;
     if choice[0] != 0x05 {
-        return Err(format!("the upstream proxy at {}:{} did not answer as SOCKS5", upstream.host, upstream.port));
+        return Err(format!(
+            "the upstream proxy at {}:{} did not answer as SOCKS5",
+            upstream.host, upstream.port
+        ));
     }
     match choice[1] {
         0x00 => {}
@@ -1064,7 +1243,11 @@ fn socks_connect(upstream: &ProxySpec, host: &str, port: u16) -> Result<TcpStrea
             }
         }
         0xff => return Err("the SOCKS5 proxy rejected all offered authentication methods".into()),
-        other => return Err(format!("the SOCKS5 proxy chose unsupported authentication method {other:#x}")),
+        other => {
+            return Err(format!(
+                "the SOCKS5 proxy chose unsupported authentication method {other:#x}"
+            ));
+        }
     }
 
     let mut request = vec![0x05u8, 0x01, 0x00];
@@ -1088,7 +1271,10 @@ fn socks_connect(upstream: &ProxySpec, host: &str, port: u16) -> Result<TcpStrea
         .map_err(|err| format!("the SOCKS5 proxy failed while requesting the connection: {err}"))?;
     let reply = read_exact(&mut stream, 4, "reading the connection reply")?;
     if reply[0] != 0x05 {
-        return Err(format!("the SOCKS5 proxy sent an unexpected reply version {:#x}", reply[0]));
+        return Err(format!(
+            "the SOCKS5 proxy sent an unexpected reply version {:#x}",
+            reply[0]
+        ));
     }
     if reply[1] != 0x00 {
         return Err(format!(
@@ -1103,7 +1289,11 @@ fn socks_connect(upstream: &ProxySpec, host: &str, port: u16) -> Result<TcpStrea
             let len = read_exact(&mut stream, 1, "reading the bound address length")?[0] as usize;
             len + 2
         }
-        other => return Err(format!("the SOCKS5 proxy replied with unknown address type {other:#x}")),
+        other => {
+            return Err(format!(
+                "the SOCKS5 proxy replied with unknown address type {other:#x}"
+            ));
+        }
     };
     let _ = read_exact(&mut stream, skip, "reading the bound address")?;
     let _ = stream.set_read_timeout(None);
@@ -1136,7 +1326,11 @@ fn parse_host_port(text: &str, default_port: u16) -> Option<(String, u16)> {
         let port = if after.is_empty() {
             default_port
         } else {
-            after.strip_prefix(':')?.parse().ok().filter(|p: &u16| *p != 0)?
+            after
+                .strip_prefix(':')?
+                .parse()
+                .ok()
+                .filter(|p: &u16| *p != 0)?
         };
         return Some((host.to_owned(), port));
     }
@@ -1154,7 +1348,9 @@ fn parse_host_port(text: &str, default_port: u16) -> Option<(String, u16)> {
 /// Splits an absolute `http://host[:port]/path?query` request target into host, port and the
 /// origin-form path (`/path?query`).
 fn parse_absolute_uri(target: &str) -> Option<(String, u16, String)> {
-    let rest = target.strip_prefix("http://").or_else(|| target.strip_prefix("HTTP://"))?;
+    let rest = target
+        .strip_prefix("http://")
+        .or_else(|| target.strip_prefix("HTTP://"))?;
     let split = rest.find(['/', '?']).unwrap_or(rest.len());
     let authority = &rest[..split];
     let tail = &rest[split..];
@@ -1222,7 +1418,11 @@ mod tests {
                     }
                 }
             });
-            Self { port, records, stop }
+            Self {
+                port,
+                records,
+                stop,
+            }
         }
 
         fn records(&self) -> Vec<SocksRecord> {
@@ -1327,7 +1527,11 @@ mod tests {
             SocksAuth::None => "none".to_owned(),
             SocksAuth::UserPass => "userpass".to_owned(),
         };
-        records.lock().unwrap().push(SocksRecord { target: format!("{host}:{port}"), auth, echo });
+        records.lock().unwrap().push(SocksRecord {
+            target: format!("{host}:{port}"),
+            auth,
+            echo,
+        });
         Ok(())
     }
 
@@ -1374,7 +1578,11 @@ mod tests {
                     }
                 }
             });
-            Self { port, records, stop }
+            Self {
+                port,
+                records,
+                stop,
+            }
         }
 
         fn records(&self) -> Vec<HttpRecord> {
@@ -1404,7 +1612,10 @@ mod tests {
                 Err(_) => return Ok(()),
             }
         }
-        let pos = buf.windows(4).position(|window| window == b"\r\n\r\n").unwrap();
+        let pos = buf
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .unwrap();
         let head = String::from_utf8_lossy(&buf[..pos]).into_owned();
         let rest = buf[pos + 4..].to_vec();
         let mut lines = head.split("\r\n");
@@ -1415,10 +1626,19 @@ mod tests {
                 headers.push((name.trim().to_ascii_lowercase(), value.trim().to_owned()));
             }
         }
-        let auth = headers.iter().find(|(name, _)| name == "proxy-authorization").map(|(_, value)| value.clone());
+        let auth = headers
+            .iter()
+            .find(|(name, _)| name == "proxy-authorization")
+            .map(|(_, value)| value.clone());
         if auth.as_deref() != expected_auth {
-            stream.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n")?;
-            records.lock().unwrap().push(HttpRecord { request_line, headers, body: Vec::new() });
+            stream.write_all(
+                b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n",
+            )?;
+            records.lock().unwrap().push(HttpRecord {
+                request_line,
+                headers,
+                body: Vec::new(),
+            });
             return Ok(());
         }
         if request_line.starts_with("CONNECT ") {
@@ -1441,15 +1661,27 @@ mod tests {
                     Err(_) => break,
                 }
             }
-            records.lock().unwrap().push(HttpRecord { request_line, headers, body });
+            records.lock().unwrap().push(HttpRecord {
+                request_line,
+                headers,
+                body,
+            });
             return Ok(());
         }
         // Plain HTTP proxy request: answer with the request line plus whatever body follows.
-        let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}", request_line.len(), request_line);
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+            request_line.len(),
+            request_line
+        );
         stream.write_all(reply.as_bytes())?;
         let mut body = rest;
         let _ = stream.read_to_end(&mut body);
-        records.lock().unwrap().push(HttpRecord { request_line, headers, body });
+        records.lock().unwrap().push(HttpRecord {
+            request_line,
+            headers,
+            body,
+        });
         Ok(())
     }
 
@@ -1465,8 +1697,12 @@ mod tests {
 
     fn connect_client(gateway: &Gateway) -> TcpStream {
         let client = TcpStream::connect(gateway.local_addr()).unwrap();
-        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        client.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         client
     }
 
@@ -1484,7 +1720,10 @@ mod tests {
             match client.read(&mut byte) {
                 Ok(0) => return true,
                 Ok(_) => {}
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock || err.kind() == io::ErrorKind::TimedOut => {
+                Err(err)
+                    if err.kind() == io::ErrorKind::WouldBlock
+                        || err.kind() == io::ErrorKind::TimedOut =>
+                {
                     if Instant::now() >= deadline {
                         return false;
                     }
@@ -1499,13 +1738,17 @@ mod tests {
         let mock = MockSocks::start(SocksAuth::UserPass, Some(("alice", "s3cret")));
         let gateway = Gateway::start().unwrap();
         assert!(gateway.is_running());
-        let spec = ProxySpec::parse(&format!("socks5://alice:s3cret@127.0.0.1:{}", mock.port)).unwrap();
+        let spec =
+            ProxySpec::parse(&format!("socks5://alice:s3cret@127.0.0.1:{}", mock.port)).unwrap();
         assert_eq!(gateway.set_upstream(spec), 1);
         let url = format!("http://127.0.0.1:{}", gateway.port());
 
         let mut client = connect_client(&gateway);
         let head = open_tunnel(&mut client, "example.test:443");
-        assert!(head.starts_with("HTTP/1.1 200 Connection Established"), "{head}");
+        assert!(
+            head.starts_with("HTTP/1.1 200 Connection Established"),
+            "{head}"
+        );
         client.write_all(b"ping-through-gateway").unwrap();
         client.shutdown(Shutdown::Write).unwrap();
         let mut echoed = Vec::new();
@@ -1525,8 +1768,14 @@ mod tests {
         assert!(reply.starts_with("GET /path?q=1 HTTP/1.1\r\n"), "{reply}");
         assert!(reply.contains("User-Agent: probe\r\n"), "{reply}");
         assert!(reply.contains("Connection: close\r\n"), "{reply}");
-        assert!(!reply.to_ascii_lowercase().contains("proxy-connection"), "{reply}");
-        assert!(!reply.to_ascii_lowercase().contains("proxy-authorization"), "{reply}");
+        assert!(
+            !reply.to_ascii_lowercase().contains("proxy-connection"),
+            "{reply}"
+        );
+        assert!(
+            !reply.to_ascii_lowercase().contains("proxy-authorization"),
+            "{reply}"
+        );
 
         let records = mock.records();
         assert_eq!(records.len(), 2);
@@ -1543,12 +1792,16 @@ mod tests {
         let basic: &'static str = Box::leak(basic.into_boxed_str());
         let mock = MockHttpProxy::start(Some(basic), b"welcome");
         let gateway = Gateway::start().unwrap();
-        let spec = ProxySpec::parse(&format!("http://alice:s3cret@127.0.0.1:{}", mock.port)).unwrap();
+        let spec =
+            ProxySpec::parse(&format!("http://alice:s3cret@127.0.0.1:{}", mock.port)).unwrap();
         gateway.set_upstream(spec);
 
         let mut client = connect_client(&gateway);
         let head = open_tunnel(&mut client, "example.test:443");
-        assert!(head.starts_with("HTTP/1.1 200 Connection Established"), "{head}");
+        assert!(
+            head.starts_with("HTTP/1.1 200 Connection Established"),
+            "{head}"
+        );
         let mut welcome = [0u8; 7];
         client.read_exact(&mut welcome).unwrap();
         assert_eq!(&welcome, b"welcome");
@@ -1568,21 +1821,45 @@ mod tests {
         let mut reply = String::new();
         plain.read_to_string(&mut reply).unwrap();
         assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"), "{reply}");
-        assert!(reply.ends_with("GET http://example.test:8080/hello?x=1 HTTP/1.1"), "{reply}");
+        assert!(
+            reply.ends_with("GET http://example.test:8080/hello?x=1 HTTP/1.1"),
+            "{reply}"
+        );
 
         let records = mock.records();
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].request_line, "CONNECT example.test:443 HTTP/1.1");
         assert_eq!(records[0].body, b"ping-http-proxy");
-        assert!(!records[0].headers.iter().any(|(name, value)| name == "proxy-authorization" && value == "Basic leaked"));
-        assert_eq!(records[1].request_line, "GET http://example.test:8080/hello?x=1 HTTP/1.1");
         assert!(
-            records[1].headers.iter().any(|(name, value)| name == "proxy-authorization" && value == basic),
+            !records[0]
+                .headers
+                .iter()
+                .any(|(name, value)| name == "proxy-authorization" && value == "Basic leaked")
+        );
+        assert_eq!(
+            records[1].request_line,
+            "GET http://example.test:8080/hello?x=1 HTTP/1.1"
+        );
+        assert!(
+            records[1]
+                .headers
+                .iter()
+                .any(|(name, value)| name == "proxy-authorization" && value == basic),
             "{:?}",
             records[1].headers
         );
-        assert!(!records[1].headers.iter().any(|(name, value)| name == "proxy-authorization" && value == "Basic leaked"));
-        assert!(!records[1].headers.iter().any(|(name, _)| name == "proxy-connection"));
+        assert!(
+            !records[1]
+                .headers
+                .iter()
+                .any(|(name, value)| name == "proxy-authorization" && value == "Basic leaked")
+        );
+        assert!(
+            !records[1]
+                .headers
+                .iter()
+                .any(|(name, _)| name == "proxy-connection")
+        );
     }
 
     #[test]
@@ -1591,7 +1868,8 @@ mod tests {
         let second = MockSocks::start(SocksAuth::None, None);
         // Short drain timing keeps the test quick while using the production code path.
         let gateway = Gateway::start_with(80, 40).unwrap();
-        gateway.set_upstream(ProxySpec::parse(&format!("socks5://127.0.0.1:{}", first.port)).unwrap());
+        gateway
+            .set_upstream(ProxySpec::parse(&format!("socks5://127.0.0.1:{}", first.port)).unwrap());
 
         let mut idle_old = connect_client(&gateway);
         assert!(open_tunnel(&mut idle_old, "idle.test:443").starts_with("HTTP/1.1 200"));
@@ -1607,7 +1885,9 @@ mod tests {
         active_old.read_exact(&mut echo).unwrap();
         assert_eq!(&echo, b"active-1");
 
-        let generation = gateway.set_upstream(ProxySpec::parse(&format!("socks5://127.0.0.1:{}", second.port)).unwrap());
+        let generation = gateway.set_upstream(
+            ProxySpec::parse(&format!("socks5://127.0.0.1:{}", second.port)).unwrap(),
+        );
         assert_eq!(generation, 2);
 
         // New connections immediately use the new upstream.
@@ -1619,13 +1899,17 @@ mod tests {
         assert_eq!(&echo, b"fresh-1");
 
         // The idle old tunnel is closed by the reaper; the active one survives while it carries data.
-        idle_old.set_read_timeout(Some(Duration::from_millis(5))).unwrap();
+        idle_old
+            .set_read_timeout(Some(Duration::from_millis(5)))
+            .unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut idle_closed = false;
         while Instant::now() < deadline {
             active_old.write_all(b"keep").unwrap();
             let mut keep = [0u8; 4];
-            active_old.read_exact(&mut keep).expect("active old tunnel echo");
+            active_old
+                .read_exact(&mut keep)
+                .expect("active old tunnel echo");
             let mut byte = [0u8; 1];
             match idle_old.read(&mut byte) {
                 Ok(0) => {
@@ -1633,7 +1917,9 @@ mod tests {
                     break;
                 }
                 Ok(_) => {}
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock || err.kind() == io::ErrorKind::TimedOut => {}
+                Err(err)
+                    if err.kind() == io::ErrorKind::WouldBlock
+                        || err.kind() == io::ErrorKind::TimedOut => {}
                 Err(_) => {
                     idle_closed = true;
                     break;
@@ -1648,7 +1934,9 @@ mod tests {
                 panic!("active old-generation tunnel closed while busy");
             }
             let mut back = [0u8; 3];
-            active_old.read_exact(&mut back).expect("active old tunnel echo");
+            active_old
+                .read_exact(&mut back)
+                .expect("active old tunnel echo");
             assert_eq!(back, payload);
         }
         // The new-generation tunnel is never reaped for being old.
@@ -1659,7 +1947,10 @@ mod tests {
         assert_eq!(&echo, b"fresh-2");
 
         // Once the old tunnel goes quiet it is closed as well.
-        assert!(wait_closed(&mut active_old, Duration::from_secs(3)), "old-generation tunnel was not closed after going idle");
+        assert!(
+            wait_closed(&mut active_old, Duration::from_secs(3)),
+            "old-generation tunnel was not closed after going idle"
+        );
         // Give the reaper thread a moment to drop the handle from the registry.
         let deadline = Instant::now() + Duration::from_secs(2);
         while gateway.old_connection_count() != 0 && Instant::now() < deadline {
@@ -1672,23 +1963,49 @@ mod tests {
         // remaining live tunnel (or shut the gateway down) first.
         let _ = fresh.shutdown(Shutdown::Both);
         let deadline = Instant::now() + Duration::from_secs(3);
-        while (first.records().len() < 2 || second.records().is_empty()) && Instant::now() < deadline {
+        while (first.records().len() < 2 || second.records().is_empty())
+            && Instant::now() < deadline
+        {
             thread::sleep(Duration::from_millis(20));
         }
-        let first_targets: Vec<String> = first.records().into_iter().map(|record| record.target).collect();
-        let second_targets: Vec<String> = second.records().into_iter().map(|record| record.target).collect();
-        assert!(first_targets.contains(&"idle.test:443".to_owned()), "{first_targets:?}");
-        assert!(first_targets.contains(&"active.test:443".to_owned()), "{first_targets:?}");
-        assert!(!first_targets.contains(&"fresh.test:443".to_owned()), "{first_targets:?}");
-        assert!(second_targets.contains(&"fresh.test:443".to_owned()), "{second_targets:?}");
-        assert!(!second_targets.contains(&"active.test:443".to_owned()), "{second_targets:?}");
+        let first_targets: Vec<String> = first
+            .records()
+            .into_iter()
+            .map(|record| record.target)
+            .collect();
+        let second_targets: Vec<String> = second
+            .records()
+            .into_iter()
+            .map(|record| record.target)
+            .collect();
+        assert!(
+            first_targets.contains(&"idle.test:443".to_owned()),
+            "{first_targets:?}"
+        );
+        assert!(
+            first_targets.contains(&"active.test:443".to_owned()),
+            "{first_targets:?}"
+        );
+        assert!(
+            !first_targets.contains(&"fresh.test:443".to_owned()),
+            "{first_targets:?}"
+        );
+        assert!(
+            second_targets.contains(&"fresh.test:443".to_owned()),
+            "{second_targets:?}"
+        );
+        assert!(
+            !second_targets.contains(&"active.test:443".to_owned()),
+            "{second_targets:?}"
+        );
     }
 
     #[test]
     fn drain_old_closes_idle_old_generation_and_clear_upstream_refuses_new() {
         let mock = MockSocks::start(SocksAuth::None, None);
         let gateway = Gateway::start().unwrap();
-        gateway.set_upstream(ProxySpec::parse(&format!("socks5://127.0.0.1:{}", mock.port)).unwrap());
+        gateway
+            .set_upstream(ProxySpec::parse(&format!("socks5://127.0.0.1:{}", mock.port)).unwrap());
 
         let mut old = connect_client(&gateway);
         assert!(open_tunnel(&mut old, "old.test:443").starts_with("HTTP/1.1 200"));
@@ -1710,17 +2027,28 @@ mod tests {
     fn upstream_errors_and_bad_credentials_never_leak_secrets() {
         let socks = MockSocks::start(SocksAuth::UserPass, Some(("alice", "right-secret")));
         let gateway = Gateway::start().unwrap();
-        gateway.set_upstream(ProxySpec::parse(&format!("socks5://alice:wrong-secret@127.0.0.1:{}", socks.port)).unwrap());
+        gateway.set_upstream(
+            ProxySpec::parse(&format!(
+                "socks5://alice:wrong-secret@127.0.0.1:{}",
+                socks.port
+            ))
+            .unwrap(),
+        );
         let mut client = connect_client(&gateway);
         let head = open_tunnel(&mut client, "example.test:443");
         assert!(head.starts_with("HTTP/1.1 502"), "{head}");
         let mut body = String::new();
         client.read_to_string(&mut body).unwrap();
-        assert!(!body.contains("wrong-secret") && !body.contains("right-secret"), "{body}");
+        assert!(
+            !body.contains("wrong-secret") && !body.contains("right-secret"),
+            "{body}"
+        );
         assert!(!head.contains("wrong-secret"), "{head}");
 
         let http = MockHttpProxy::start(Some("Basic b3RoZXI6cmlnaHQ="), b"");
-        gateway.set_upstream(ProxySpec::parse(&format!("http://alice:top-secret@127.0.0.1:{}", http.port)).unwrap());
+        gateway.set_upstream(
+            ProxySpec::parse(&format!("http://alice:top-secret@127.0.0.1:{}", http.port)).unwrap(),
+        );
         let mut client = connect_client(&gateway);
         let head = open_tunnel(&mut client, "example.test:443");
         assert!(head.starts_with("HTTP/1.1 502"), "{head}");
@@ -1728,7 +2056,10 @@ mod tests {
         client.read_to_string(&mut body).unwrap();
         assert!(body.contains("407"), "{body}");
         assert!(!body.contains("top-secret"), "{body}");
-        assert!(!body.to_ascii_lowercase().contains("proxy-authorization"), "{body}");
+        assert!(
+            !body.to_ascii_lowercase().contains("proxy-authorization"),
+            "{body}"
+        );
 
         // An unreachable upstream reports a short 502 without echoing any URL.
         gateway.set_upstream(ProxySpec::parse("http://127.0.0.1:1").unwrap());
@@ -1754,7 +2085,8 @@ mod tests {
     fn shutdown_closes_listener_and_tunnels() {
         let mock = MockSocks::start(SocksAuth::None, None);
         let gateway = Gateway::start().unwrap();
-        gateway.set_upstream(ProxySpec::parse(&format!("socks5://127.0.0.1:{}", mock.port)).unwrap());
+        gateway
+            .set_upstream(ProxySpec::parse(&format!("socks5://127.0.0.1:{}", mock.port)).unwrap());
         let mut old = connect_client(&gateway);
         assert!(open_tunnel(&mut old, "old.test:443").starts_with("HTTP/1.1 200"));
         old.write_all(b"hi").unwrap();
@@ -1764,7 +2096,8 @@ mod tests {
         assert!(!gateway.is_running());
         assert!(wait_closed(&mut old, Duration::from_secs(2)));
         let deadline = Instant::now() + Duration::from_secs(2);
-        while TcpStream::connect_timeout(&gateway.local_addr(), Duration::from_millis(100)).is_ok() {
+        while TcpStream::connect_timeout(&gateway.local_addr(), Duration::from_millis(100)).is_ok()
+        {
             assert!(Instant::now() < deadline, "gateway listener did not stop");
             thread::sleep(Duration::from_millis(20));
         }

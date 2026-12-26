@@ -46,8 +46,13 @@ impl ProxyPool {
                 return Err(format!("Proxy pool line {}: {err}", index + 1));
             }
         }
-        let has_template = entries.iter().any(|entry| entry.contains(SESSION_PLACEHOLDER));
-        Ok(Self { entries, has_template })
+        let has_template = entries
+            .iter()
+            .any(|entry| entry.contains(SESSION_PLACEHOLDER));
+        Ok(Self {
+            entries,
+            has_template,
+        })
     }
 
     /// Whether this pool can rotate between candidates (more than one entry or a `{session}`
@@ -188,14 +193,20 @@ mod tests {
         .unwrap();
         assert!(pool.rotatable());
         assert!(pool.accepts("socks5://b.example:1080"));
-        assert_eq!(pool.initial(Some("socks5://b.example:1080"), "tok"), "socks5://b.example:1080");
+        assert_eq!(
+            pool.initial(Some("socks5://b.example:1080"), "tok"),
+            "socks5://b.example:1080"
+        );
         assert_eq!(pool.initial(Some("gone"), "tok"), "http://a.example:8080");
         let mut seen = Vec::new();
         pool.next_candidates("http://a.example:8080", |candidate| {
             seen.push(candidate);
             seen.len() >= 2
         });
-        assert_eq!(seen, vec!["socks5://b.example:1080", "http://c.example:3128"]);
+        assert_eq!(
+            seen,
+            vec!["socks5://b.example:1080", "http://c.example:3128"]
+        );
     }
 
     #[test]
@@ -229,7 +240,10 @@ mod tests {
             seen.len() >= 3
         });
         assert_eq!(seen.len(), 3);
-        assert!(seen.iter().all(|candidate| candidate != &first && pool.accepts(candidate)));
+        assert!(
+            seen.iter()
+                .all(|candidate| candidate != &first && pool.accepts(candidate))
+        );
     }
 
     #[test]

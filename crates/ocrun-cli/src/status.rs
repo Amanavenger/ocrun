@@ -1,0 +1,258 @@
+#![allow(unused_imports)]
+use crate::*;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use ocrun_egress::gateway::Gateway;
+use ocrun_egress::ledger::{CANDIDATE_MAX_COOLDOWN_MS, Ledger, bucket_key, candidate_key, now_ms};
+use ocrun_egress::pool::ProxyPool;
+use ocrun_egress::proxy::ProxySpec;
+use rusqlite::{Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+#[cfg(unix)]
+use std::sync::atomic::AtomicI32;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+pub(crate) struct StatusDetails<'a> {
+    pub(crate) live: Option<&'a Value>,
+    pub(crate) trace: Option<&'a (String, String)>,
+    pub(crate) warp_service: &'a str,
+    pub(crate) warp_tunnel: &'a str,
+    pub(crate) warp_proxy_owner: Option<&'a str>,
+    pub(crate) usque_binary: &'a str,
+    pub(crate) usque_config_exists: bool,
+    pub(crate) tor_owner: Option<&'a str>,
+    pub(crate) cooldown: Option<&'a str>,
+    pub(crate) ledger_buckets: usize,
+    pub(crate) ledger_candidates: usize,
+}
+
+pub(crate) fn status_outputs(config: &Config, details: &StatusDetails<'_>) -> (Value, String) {
+    let mut data = json!({
+        "backend": config.backend.to_string(),
+        "routing": config.routing,
+        "activeProxy": if config.backend == Backend::Proxy { ProxySpec::parse(&config.proxy_active).ok().map(|spec| spec.redacted()) } else { None },
+        "gateway": details.live,
+        "trace": details.trace.map(|(ip, warp)| json!({"ip":ip,"warp":warp})),
+        "torPortOwner": details.tor_owner,
+        "ledger": {"buckets":details.ledger_buckets,"candidates":details.ledger_candidates}
+    });
+    match config.backend {
+        Backend::Warp => {
+            data["warpService"] = json!(details.warp_service);
+            data["warpTunnel"] = json!(details.warp_tunnel);
+            data["warpPortOwner"] = json!(details.warp_proxy_owner);
+            if let Some(until) = details.cooldown {
+                data["cooldownUntil"] = json!(until);
+            }
+        }
+        Backend::Usque => {
+            data["usque"] = json!({
+                "binary": details.usque_binary,
+                "configExists": details.usque_config_exists,
+            });
+            data["warpTunnel"] = json!(details.warp_tunnel);
+            if let Some(until) = details.cooldown {
+                data["cooldownUntil"] = json!(until);
+            }
+        }
+        Backend::Tor | Backend::Proxy | Backend::Wireguard => {}
+    }
+    let mut text = format!(
+        "backend: {}\nrouting: {}\n",
+        config.backend,
+        if config.routing { "on" } else { "off" }
+    );
+    if config.backend == Backend::Proxy {
+        let active = ProxySpec::parse(&config.proxy_active)
+            .map(|spec| spec.redacted())
+            .unwrap_or_else(|_| "unavailable".into());
+        text.push_str(&format!("active proxy: {active}\n"));
+    }
+    if let Some(live) = details.live {
+        let port = live["port"]
+            .as_u64()
+            .map_or("inactive".into(), |p| p.to_string());
+        text.push_str(&format!(
+            "gateway: port={port} generation={} connections={} old={}\n",
+            live["generation"], live["connections"], live["oldConnections"]
+        ));
+    } else {
+        text.push_str("gateway: inactive\n");
+    }
+    if let Some((ip, warp)) = details.trace {
+        text.push_str(&format!("Cloudflare trace: {ip} warp={warp}\n"));
+    } else {
+        text.push_str("Cloudflare trace: unavailable\n");
+    }
+    match config.backend {
+        Backend::Warp => {
+            text.push_str(&format!(
+                "WARP service: {}\nWARP tunnel: {}\n",
+                details.warp_service, details.warp_tunnel
+            ));
+            if let Some(owner) = details.warp_proxy_owner {
+                text.push_str(&format!("WARP proxy port owner: {owner}\n"));
+            }
+            if let Some(until) = details.cooldown {
+                text.push_str(&format!("WARP cooldown: until {until}\n"));
+            }
+        }
+        Backend::Usque => {
+            text.push_str(&format!(
+                "usque: {} (usque-config.json: {})\nWARP tunnel: {}\n",
+                details.usque_binary,
+                if details.usque_config_exists {
+                    "exists"
+                } else {
+                    "missing"
+                },
+                details.warp_tunnel
+            ));
+            if let Some(until) = details.cooldown {
+                text.push_str(&format!("usque cooldown: until {until}\n"));
+            }
+        }
+        Backend::Tor | Backend::Proxy | Backend::Wireguard => {}
+    }
+    if let Some(owner) = details.tor_owner {
+        text.push_str(&format!("Tor SOCKS port owner: {owner}\n"));
+    }
+    text.push_str(&format!(
+        "ledger: {} buckets, {} candidates\n",
+        details.ledger_buckets, details.ledger_candidates
+    ));
+    (data, text)
+}
+
+pub(crate) fn live_gateway_proxy(live: Option<&Value>) -> Option<String> {
+    live.and_then(|response| response["port"].as_u64())
+        .filter(|port| (1..=u16::MAX as u64).contains(port))
+        .map(|port| format!("http://127.0.0.1:{port}"))
+}
+pub(crate) fn status(base: &Path, config: &Config, as_json: bool) -> Result<(), String> {
+    let live = ctl_request(&base.join("ctl.sock"), json!({"method":"status"})).ok();
+    let live_proxy = live_gateway_proxy(live.as_ref());
+    let trace = if let Some(proxy) = live_proxy {
+        trace_gateway_using_proxy(Some(proxy), Duration::from_secs(15)).ok()
+    } else {
+        trace_report(config).ok()
+    };
+    let owner = (config.backend == Backend::Tor)
+        .then(|| port_owner(config.tor_socks_port))
+        .flatten();
+    let (warp, warp_proxy_owner) = if config.backend == Backend::Warp {
+        let warp = resolve_warp_cli()
+            .ok()
+            .and_then(|cli| {
+                Command::new(cli)
+                    .args(["--no-ansi", "status"])
+                    .output()
+                    .ok()
+            })
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .unwrap_or_else(|| "not installed or unavailable".into());
+        (warp, port_owner(warp_port(config)))
+    } else {
+        (String::new(), None)
+    };
+    let usque_binary = if config.backend == Backend::Usque {
+        resolve_usque()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "not found".into())
+    } else {
+        String::new()
+    };
+    let usque_config_exists =
+        config.backend == Backend::Usque && usque_config_path(config).is_file();
+    let cd_until = read_cooldown(base).unwrap_or(0);
+    let cd = (matches!(config.backend, Backend::Warp | Backend::Usque) && cd_until > now_ms())
+        .then(|| local_time(cd_until));
+    let ledger = Ledger::load(&base.join("egress-ledger.json"));
+    let warp_tunnel = trace
+        .as_ref()
+        .map(|(_, state)| state.as_str())
+        .unwrap_or("unavailable");
+    let details = StatusDetails {
+        live: live.as_ref(),
+        trace: trace.as_ref(),
+        warp_service: &warp,
+        warp_tunnel,
+        warp_proxy_owner: warp_proxy_owner.as_deref(),
+        usque_binary: &usque_binary,
+        usque_config_exists,
+        tor_owner: owner.as_deref(),
+        cooldown: cd.as_deref(),
+        ledger_buckets: ledger.buckets.len(),
+        ledger_candidates: ledger.candidates.len(),
+    };
+    let (data, text) = status_outputs(config, &details);
+    if as_json {
+        println!("{data}");
+    } else {
+        print!("{text}");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn port_owner(port: u16) -> Option<String> {
+    if port == 0 {
+        return None;
+    }
+    let interface = format!("-iTCP:{port}");
+    let out = Command::new("lsof")
+        .args(["-nP", interface.as_str(), "-sTCP:LISTEN", "-t"])
+        .output()
+        .ok()?;
+    let pid = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()?
+        .trim()
+        .to_owned();
+    process_name(&pid)
+}
+#[cfg(target_os = "linux")]
+pub(crate) fn port_owner(port: u16) -> Option<String> {
+    if port == 0 {
+        return None;
+    }
+    let filter = format!("sport = :{port}");
+    let out = Command::new("ss").args(["-ltnp", &filter]).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    if let Some(pid) = text
+        .split("pid=")
+        .nth(1)
+        .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(name) = process_name(pid) {
+            return Some(name);
+        }
+    }
+    let interface = format!("-iTCP:{port}");
+    let out = Command::new("lsof")
+        .args(["-nP", interface.as_str(), "-sTCP:LISTEN", "-t"])
+        .output()
+        .ok()?;
+    process_name(String::from_utf8_lossy(&out.stdout).lines().next()?.trim())
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(crate) fn port_owner(_: u16) -> Option<String> {
+    None
+}
+pub(crate) fn process_name(pid: &str) -> Option<String> {
+    let output = Command::new("ps")
+        .args(["-o", "comm=", "-p", pid])
+        .output()
+        .ok()?;
+    let command = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!command.is_empty()).then_some(command)
+}

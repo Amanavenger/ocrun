@@ -32,7 +32,10 @@ impl Session {
         let reader_stream = stream
             .try_clone()
             .map_err(|err| format!("could not set up the control connection: {err}"))?;
-        Ok(Self { writer: stream, reader: BufReader::new(reader_stream) })
+        Ok(Self {
+            writer: stream,
+            reader: BufReader::new(reader_stream),
+        })
     }
 
     fn command(&mut self, line: &str) -> Result<Vec<String>, String> {
@@ -68,7 +71,11 @@ fn reply_ok(lines: &[String]) -> bool {
 fn reply_summary(lines: &[String]) -> String {
     lines
         .iter()
-        .map(|line| line.trim_start_matches(|c: char| c.is_ascii_digit() || c == '-' || c == '+' || c == ' '))
+        .map(|line| {
+            line.trim_start_matches(|c: char| {
+                c.is_ascii_digit() || c == '-' || c == '+' || c == ' '
+            })
+        })
         .collect::<Vec<_>>()
         .join("; ")
 }
@@ -154,7 +161,10 @@ pub fn newnym(port: u16, password: &str) -> Result<(), String> {
     if reply_ok(&lines) {
         Ok(())
     } else {
-        Err(format!("Tor refused the new-circuit signal: {}", reply_summary(&lines)))
+        Err(format!(
+            "Tor refused the new-circuit signal: {}",
+            reply_summary(&lines)
+        ))
     }
 }
 
@@ -199,7 +209,9 @@ fn auth_with_cookie(port: u16) -> Result<Session, String> {
 /// Parses `COOKIE_FILE="..."` from a `PROTOCOLINFO` reply (quoted with backslash escapes).
 fn parse_cookie_file(lines: &[String]) -> Option<String> {
     for line in lines {
-        let Some(start) = line.find("COOKIE_FILE=\"") else { continue };
+        let Some(start) = line.find("COOKIE_FILE=\"") else {
+            continue;
+        };
         let rest = &line[start + "COOKIE_FILE=\"".len()..];
         let mut out = String::new();
         let mut chars = rest.chars();
@@ -221,16 +233,23 @@ fn parse_cookie_file(lines: &[String]) -> Option<String> {
 fn default_cookie_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
     if let Some(home) = std::env::var_os("HOME") {
-            let home = PathBuf::from(home);
-            paths.push(home.join(".tor").join("control_auth_cookie"));
-            paths.push(home.join("Library").join("Application Support").join("TorBrowser").join("Data").join("Tor").join("control_auth_cookie"));
+        let home = PathBuf::from(home);
+        paths.push(home.join(".tor").join("control_auth_cookie"));
+        paths.push(
+            home.join("Library")
+                .join("Application Support")
+                .join("TorBrowser")
+                .join("Data")
+                .join("Tor")
+                .join("control_auth_cookie"),
+        );
     }
     for fixed in [
-            "/var/run/tor/control.authcookie",
-            "/run/tor/control.authcookie",
-            "/var/lib/tor/control_auth_cookie",
-            "/usr/local/var/lib/tor/control_auth_cookie",
-            "/opt/homebrew/var/lib/tor/control_auth_cookie",
+        "/var/run/tor/control.authcookie",
+        "/run/tor/control.authcookie",
+        "/var/lib/tor/control_auth_cookie",
+        "/usr/local/var/lib/tor/control_auth_cookie",
+        "/opt/homebrew/var/lib/tor/control_auth_cookie",
     ] {
         paths.push(PathBuf::from(fixed));
     }
@@ -285,7 +304,11 @@ mod tests {
                     }
                 }
             });
-            Self { port, signals, stop }
+            Self {
+                port,
+                signals,
+                stop,
+            }
         }
 
         fn signals(&self) -> Vec<String> {
@@ -333,7 +356,11 @@ mod tests {
                     Mode::RefuseAll => false,
                 };
                 authed = ok;
-                if ok { "250 OK\r\n".to_owned() } else { "515 Authentication failed\r\n".to_owned() }
+                if ok {
+                    "250 OK\r\n".to_owned()
+                } else {
+                    "515 Authentication failed\r\n".to_owned()
+                }
             } else if line == "SIGNAL NEWNYM" {
                 if authed {
                     signals.lock().unwrap().push(line);
@@ -357,7 +384,10 @@ mod tests {
         let path = cookie_test_path();
         std::fs::write(&path, bytes).unwrap();
         (
-            Mode::Cookie { bytes: bytes.to_vec(), path: path.to_string_lossy().into_owned() },
+            Mode::Cookie {
+                bytes: bytes.to_vec(),
+                path: path.to_string_lossy().into_owned(),
+            },
             path,
         )
     }
@@ -400,7 +430,10 @@ mod tests {
         let closed = listener.local_addr().unwrap().port();
         drop(listener);
         let err = newnym(closed, "").unwrap_err();
-        assert!(err.contains("refused authentication") || err.contains("not reachable"), "{err}");
+        assert!(
+            err.contains("refused authentication") || err.contains("not reachable"),
+            "{err}"
+        );
     }
 
     #[test]

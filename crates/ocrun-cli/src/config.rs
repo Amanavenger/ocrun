@@ -1,0 +1,201 @@
+#![allow(unused_imports)]
+use crate::*;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use ocrun_egress::gateway::Gateway;
+use ocrun_egress::ledger::{CANDIDATE_MAX_COOLDOWN_MS, Ledger, bucket_key, candidate_key, now_ms};
+use ocrun_egress::pool::ProxyPool;
+use ocrun_egress::proxy::ProxySpec;
+use rusqlite::{Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+#[cfg(unix)]
+use std::sync::atomic::AtomicI32;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+pub(crate) const DEFAULT_MODEL: &str = "opencode/deepseek-v4.1-flash-free";
+
+pub(crate) const CTL_TIMEOUT: Duration = Duration::from_secs(8);
+pub(crate) const CTL_LONG_TIMEOUT: Duration = Duration::from_secs(300);
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, ValueEnum, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Backend {
+    Warp,
+    Tor,
+    Proxy,
+    Wireguard,
+    Usque,
+}
+
+impl std::fmt::Display for Backend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Warp => "warp",
+            Self::Tor => "tor",
+            Self::Proxy => "proxy",
+            Self::Wireguard => "wireguard",
+            Self::Usque => "usque",
+        })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct Config {
+    pub(crate) backend: Backend,
+    pub(crate) routing: bool,
+    pub(crate) proxy_pool: String,
+    pub(crate) proxy_active: String,
+    pub(crate) tor_port: u16,
+    pub(crate) tor_socks_port: u16,
+    pub(crate) tor_password: String,
+    pub(crate) wireguard_conf: String,
+    pub(crate) probe_model: String,
+    pub(crate) warp_last_rotation_ms: i64,
+    pub(crate) warp_trusted_flags: u8,
+    pub(crate) warp_port: u16,
+    pub(crate) usque_config: String,
+    pub(crate) usque_port: u16,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            backend: Backend::Warp,
+            routing: false,
+            proxy_pool: String::new(),
+            proxy_active: String::new(),
+            tor_port: 9051,
+            tor_socks_port: 9050,
+            tor_password: String::new(),
+            wireguard_conf: String::new(),
+            probe_model: DEFAULT_MODEL.into(),
+            warp_last_rotation_ms: 0,
+            warp_trusted_flags: 0,
+            warp_port: 40000,
+            usque_config: default_usque_config_path().to_string_lossy().into_owned(),
+            usque_port: 40000,
+        }
+    }
+}
+pub(crate) fn base_dir() -> Result<PathBuf, String> {
+    if let Some(p) = std::env::var_os("OCRUN_HOME") {
+        return Ok(PathBuf::from(p));
+    }
+    let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
+    Ok(PathBuf::from(home).join(".local/share/ocrun"))
+}
+pub(crate) fn engine_dir(base: &Path, name: &str) -> PathBuf {
+    base.join("engine").join(name)
+}
+
+pub(crate) fn config_path(base: &Path) -> PathBuf {
+    base.join("egress.json")
+}
+pub(crate) fn load_config(base: &Path) -> Result<Config, String> {
+    let p = config_path(base);
+    if !p.exists() {
+        return Ok(Config::default());
+    }
+    let bytes = fs::read(&p).map_err(|e| format!("could not read egress settings: {e}"))?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("egress settings are invalid JSON: {e}"))
+}
+pub(crate) fn save_config(base: &Path, config: &Config) -> Result<(), String> {
+    fs::create_dir_all(base).map_err(|e| format!("could not create ocrun data folder: {e}"))?;
+    set_private_dir(base);
+    atomic_write(
+        &config_path(base),
+        serde_json::to_vec_pretty(config).map_err(|e| e.to_string())?,
+    )
+}
+pub(crate) fn atomic_write(path: &Path, bytes: Vec<u8>) -> Result<(), String> {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, bytes).map_err(|e| format!("could not write settings: {e}"))?;
+    set_private(&tmp);
+    fs::rename(&tmp, path).map_err(|e| format!("could not install settings: {e}"))?;
+    set_private(path);
+    Ok(())
+}
+#[cfg(unix)]
+pub(crate) fn set_private(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+}
+#[cfg(not(unix))]
+pub(crate) fn set_private(_: &Path) {}
+#[cfg(unix)]
+pub(crate) fn set_private_dir(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+}
+#[cfg(not(unix))]
+pub(crate) fn set_private_dir(_: &Path) {}
+pub(crate) fn ensure_dirs(base: &Path) -> Result<(), String> {
+    set_private_dir(base);
+    for name in ["config", "data", "state", "cache"] {
+        let path = engine_dir(base, name);
+        fs::create_dir_all(&path)
+            .map_err(|e| format!("could not create isolated engine directories: {e}"))?;
+        set_private_dir(&path);
+    }
+    let backups = base.join("backups");
+    fs::create_dir_all(&backups).map_err(|e| format!("could not create ocrun directories: {e}"))?;
+    set_private_dir(&backups);
+    set_private_dir(base);
+    Ok(())
+}
+pub(crate) fn engine_env(cmd: &mut Command, base: &Path) {
+    cmd.env("XDG_CONFIG_HOME", engine_dir(base, "config"));
+    cmd.env("XDG_DATA_HOME", engine_dir(base, "data"));
+    cmd.env("XDG_STATE_HOME", engine_dir(base, "state"));
+    cmd.env("XDG_CACHE_HOME", engine_dir(base, "cache"));
+    for key in [
+        "OPENCODE_CONFIG",
+        "OPENCODE_CONFIG_DIR",
+        "OPENCODE_CONFIG_CONTENT",
+        "OPENCODE_DB",
+    ] {
+        cmd.env_remove(key);
+    }
+}
+pub(crate) fn tor_control_port(socks_port: u16) -> u16 {
+    match socks_port {
+        9050 => 9051,
+        9150 => 9151,
+        port => port.saturating_add(1),
+    }
+}
+pub(crate) fn warp_port(config: &Config) -> u16 {
+    if config.warp_port == 0 {
+        40000
+    } else {
+        config.warp_port
+    }
+}
+pub(crate) fn default_usque_config_path() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default()
+        .join(".local/share/ocrun/usque-config.json")
+}
+pub(crate) fn usque_config_path(config: &Config) -> PathBuf {
+    if config.usque_config.is_empty() {
+        default_usque_config_path()
+    } else {
+        PathBuf::from(&config.usque_config)
+    }
+}
+pub(crate) fn usque_port(config: &Config) -> u16 {
+    if config.usque_port == 0 {
+        40000
+    } else {
+        config.usque_port
+    }
+}

@@ -67,7 +67,9 @@ impl ProxySpec {
             Some(index) => {
                 let raw = &trimmed[..index];
                 let scheme = ProxyScheme::parse(raw).ok_or_else(|| {
-                    format!("Unsupported proxy scheme '{raw}' (use http, https, socks5 or socks5h).")
+                    format!(
+                        "Unsupported proxy scheme '{raw}' (use http, https, socks5 or socks5h)."
+                    )
                 })?;
                 (scheme, &trimmed[index + 3..])
             }
@@ -105,7 +107,9 @@ impl ProxySpec {
         if host.is_empty() {
             return Err("The proxy URL has no host.".into());
         }
-        if host.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '@' | '/' | '?' | '#' | '[' | ']')) {
+        if host.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, '@' | '/' | '?' | '#' | '[' | ']')
+        }) {
             return Err("The proxy host contains characters that are not allowed.".into());
         }
         if username.as_deref().is_some_and(|u| u.len() > 255)
@@ -113,7 +117,13 @@ impl ProxySpec {
         {
             return Err("The proxy username or password is too long.".into());
         }
-        Ok(Self { scheme, host, port, username, password })
+        Ok(Self {
+            scheme,
+            host,
+            port,
+            username,
+            password,
+        })
     }
 
     pub fn is_http(&self) -> bool {
@@ -135,12 +145,22 @@ impl ProxySpec {
 
     /// Canonical proxy URL including credentials (percent-encoded), for env vars and clients.
     pub fn url(&self) -> String {
-        format!("{}://{}{}", self.scheme.as_str(), self.userinfo(true), self.authority())
+        format!(
+            "{}://{}{}",
+            self.scheme.as_str(),
+            self.userinfo(true),
+            self.authority()
+        )
     }
 
     /// Canonical proxy URL with any password masked as `***`, safe for UI and logs.
     pub fn redacted(&self) -> String {
-        format!("{}://{}{}", self.scheme.as_str(), self.userinfo(false), self.authority())
+        format!(
+            "{}://{}{}",
+            self.scheme.as_str(),
+            self.userinfo(false),
+            self.authority()
+        )
     }
 
     fn userinfo(&self, include_password: bool) -> String {
@@ -148,11 +168,19 @@ impl ProxySpec {
             (None, None) => String::new(),
             (Some(user), None) => format!("{}@", percent_encode(user)),
             (Some(user), Some(pass)) => {
-                let pass = if include_password { percent_encode(pass) } else { "***".to_owned() };
+                let pass = if include_password {
+                    percent_encode(pass)
+                } else {
+                    "***".to_owned()
+                };
                 format!("{}:{}@", percent_encode(user), pass)
             }
             (None, Some(pass)) => {
-                let pass = if include_password { percent_encode(pass) } else { "***".to_owned() };
+                let pass = if include_password {
+                    percent_encode(pass)
+                } else {
+                    "***".to_owned()
+                };
                 format!(":{pass}@")
             }
         }

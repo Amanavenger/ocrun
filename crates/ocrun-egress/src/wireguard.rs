@@ -115,7 +115,9 @@ pub fn validate_config(config: &Path, text: &str) -> Result<ConfigSummary, Strin
                         finish_peer(peers, &mut peer_public_key, &mut peer_allowed)?;
                     }
                     if interface_seen {
-                        return Err("The WireGuard config has more than one [Interface] section.".into());
+                        return Err(
+                            "The WireGuard config has more than one [Interface] section.".into(),
+                        );
                     }
                     interface_seen = true;
                     section = Section::Interface;
@@ -240,12 +242,24 @@ PersistentKeepalive = 25
         let err = validate_config(Path::new("wg.conf"), &split).unwrap_err();
         assert!(err.contains("full-tunnel"), "{err}");
         let no_key = FULL.replace("PrivateKey = aGVsbG8gd29ybGQgdGhpcyBpcyBhIGtleQ==", "");
-        assert!(validate_config(Path::new("wg.conf"), &no_key).unwrap_err().contains("PrivateKey"));
+        assert!(
+            validate_config(Path::new("wg.conf"), &no_key)
+                .unwrap_err()
+                .contains("PrivateKey")
+        );
         let no_peer = FULL.split("[Peer]").next().unwrap();
-        assert!(validate_config(Path::new("wg.conf"), no_peer).unwrap_err().contains("Peer"));
+        assert!(
+            validate_config(Path::new("wg.conf"), no_peer)
+                .unwrap_err()
+                .contains("Peer")
+        );
         assert!(validate_config(Path::new("wg.conf"), "garbage").is_err());
         let no_addr = FULL.replace("Address = 10.7.0.2/32, fd00::2/128", "");
-        assert!(validate_config(Path::new("wg.conf"), &no_addr).unwrap_err().contains("Address"));
+        assert!(
+            validate_config(Path::new("wg.conf"), &no_addr)
+                .unwrap_err()
+                .contains("Address")
+        );
     }
 
     #[test]

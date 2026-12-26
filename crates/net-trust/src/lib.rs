@@ -72,7 +72,11 @@ mod native {
     pub fn agent_config_for(
         base: &str,
     ) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
-        if base.as_bytes().get(..7).is_some_and(|p| p.eq_ignore_ascii_case(b"http://")) {
+        if base
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+        {
             base_config()
         } else {
             agent_config()
@@ -92,7 +96,9 @@ mod native {
     pub fn is_certificate_refusal(e: &ureq::Error) -> bool {
         match e {
             ureq::Error::Rustls(_) => true,
-            ureq::Error::Io(io) => io.get_ref().is_some_and(|inner| inner.is::<rustls::Error>()),
+            ureq::Error::Io(io) => io
+                .get_ref()
+                .is_some_and(|inner| inner.is::<rustls::Error>()),
             _ => false,
         }
     }
@@ -191,10 +197,16 @@ mod native {
     /// Approximate Rust-heap bytes retained by the process-wide shared TLS root stores and
     /// `rustls::ClientConfig`s (`0` if TLS has not been initialized yet).
     pub fn estimated_bytes() -> usize {
-        let shared =
-            if SHARED_RUSTLS.get().is_some() { SHARED_RUSTLS_BYTES.load(Ordering::Acquire) } else { 0 };
-        let builtin =
-            if BUILTIN_RUSTLS.get().is_some() { BUILTIN_RUSTLS_BYTES.load(Ordering::Acquire) } else { 0 };
+        let shared = if SHARED_RUSTLS.get().is_some() {
+            SHARED_RUSTLS_BYTES.load(Ordering::Acquire)
+        } else {
+            0
+        };
+        let builtin = if BUILTIN_RUSTLS.get().is_some() {
+            BUILTIN_RUSTLS_BYTES.load(Ordering::Acquire)
+        } else {
+            0
+        };
         shared.saturating_add(builtin)
     }
 
@@ -254,13 +266,12 @@ mod native {
         )
     }
 
-        fn build_rustls_client_config() -> Arc<rustls::ClientConfig> {
+    fn build_rustls_client_config() -> Arc<rustls::ClientConfig> {
         let mut store = rustls::RootCertStore::empty();
-        let started = std::time::Instant::now();
         let system = rustls_native_certs::load_native_certs().certs;
-        let count = system.len();
-        let cap = webpki_root_certs::TLS_SERVER_ROOT_CERTS.len() + count;
-        let mut seen: std::collections::HashSet<&[u8]> = std::collections::HashSet::with_capacity(cap);
+        let cap = webpki_root_certs::TLS_SERVER_ROOT_CERTS.len() + system.len();
+        let mut seen: std::collections::HashSet<&[u8]> =
+            std::collections::HashSet::with_capacity(cap);
         let mut unique: Vec<rustls::pki_types::CertificateDer<'_>> = Vec::with_capacity(cap);
         for cert in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
             let der: &[u8] = cert.as_ref();
@@ -279,11 +290,6 @@ mod native {
         drop(system);
         store.roots.shrink_to_fit();
         let store_bytes = root_store_bytes(&store);
-        eprintln!(
-            "net-trust: read {count} roots from the system store in {} us ({} total unique roots)",
-            started.elapsed().as_micros(),
-            store.roots.len(),
-        );
         let config = finish_client_config(store);
         SHARED_RUSTLS_BYTES.store(store_bytes, Ordering::Release);
         config
@@ -311,8 +317,12 @@ mod native {
         cfg: &ureq::tls::TlsConfig,
         marker: &OnceLock<Arc<Vec<ureq::tls::Certificate<'static>>>>,
     ) -> bool {
-        let ureq::tls::RootCerts::Specific(certs) = cfg.root_certs() else { return false };
-        let Some(expected) = marker.get() else { return false };
+        let ureq::tls::RootCerts::Specific(certs) = cfg.root_certs() else {
+            return false;
+        };
+        let Some(expected) = marker.get() else {
+            return false;
+        };
         cfg.provider() == ureq::tls::TlsProvider::Rustls
             && cfg.client_cert().is_none()
             && cfg.use_sni()
@@ -437,7 +447,9 @@ mod native {
             use ureq::unversioned::transport::{Either, LazyBuffers, TransportAdapter};
 
             let Some(transport) = chained else {
-                return Err(ureq::Error::Tls("SharedRustlsConnector requires a chained transport"));
+                return Err(ureq::Error::Tls(
+                    "SharedRustlsConnector requires a chained transport",
+                ));
             };
             if !details.needs_tls() || transport.is_tls() {
                 return Ok(Some(Either::A(transport)));
@@ -447,7 +459,10 @@ mod native {
                 .authority()
                 .ok_or(ureq::Error::Tls("Missing URI authority for TLS"))?;
             let host = authority.host();
-            let host_bare = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(host);
+            let host_bare = host
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(host);
             let name = rustls::pki_types::ServerName::try_from(host_bare)
                 .map_err(|_| ureq::Error::Tls("Rustls invalid dns name error"))?
                 .to_owned();
@@ -484,7 +499,9 @@ mod native {
     fn remaining_connect_timeout(
         details: &ureq::unversioned::transport::ConnectionDetails,
     ) -> ureq::unversioned::transport::NextTimeout {
-        use ureq::unversioned::transport::time::{Duration as UreqDuration, Instant as UreqInstant};
+        use ureq::unversioned::transport::time::{
+            Duration as UreqDuration, Instant as UreqInstant,
+        };
 
         let mut timeout = details.timeout;
         if let (UreqDuration::Exact(limit), UreqInstant::Exact(now), UreqInstant::Exact(started)) =
@@ -519,8 +536,11 @@ mod native {
 
     impl Drop for SharedRustlsTransport {
         fn drop(&mut self) {
-            let total =
-                self.base_bytes.saturating_add(if self.buffers_counted { self.buf_budget } else { 0 });
+            let total = self.base_bytes.saturating_add(if self.buffers_counted {
+                self.buf_budget
+            } else {
+                0
+            });
             LIVE_POOL_BYTES.fetch_sub(total, Ordering::Relaxed);
         }
     }
@@ -563,19 +583,25 @@ mod native {
             Ok(amount > 0)
         }
 
-        fn is_open(&mut self) -> bool { self.stream.get_mut().get_mut().is_open() }
-        fn is_tls(&self) -> bool { true }
+        fn is_open(&mut self) -> bool {
+            self.stream.get_mut().get_mut().is_open()
+        }
+        fn is_tls(&self) -> bool {
+            true
+        }
     }
 
     fn build_shared_connector(kind: SharedTlsKind) -> SharedConnector {
         use ureq::unversioned::transport::{ConnectProxyConnector, Connector, TcpConnector};
 
-        let chain = ()
-            .chain(ConnectProxyConnector::default())
-            .chain(TcpConnector::default())
-            .chain(SharedRustlsConnector(kind))
-            .chain(BoxTransportConnector);
-        SharedConnector { inner: Box::new(chain) }
+        let chain =
+            ().chain(ConnectProxyConnector::default())
+                .chain(TcpConnector::default())
+                .chain(SharedRustlsConnector(kind))
+                .chain(BoxTransportConnector);
+        SharedConnector {
+            inner: Box::new(chain),
+        }
     }
 
     fn shared_connector() -> &'static SharedConnector {
@@ -612,7 +638,7 @@ mod native {
         }
     }
 
-        impl TlsTcpStream {
+    impl TlsTcpStream {
         /// Performs the blocking TLS client handshake on `tcp` for `host` within `timeout`, using
         /// the shared process-wide `rustls::ClientConfig` (compiled-in + OS trust store).
         pub fn connect(
@@ -621,7 +647,10 @@ mod native {
             timeout: std::time::Duration,
         ) -> Result<Self, TlsConnectError> {
             let deadline = std::time::Instant::now() + timeout;
-            let host_bare = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(host);
+            let host_bare = host
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(host);
             let name = rustls::pki_types::ServerName::try_from(host_bare)
                 .map_err(|_| TlsConnectError::InvalidHost)?
                 .to_owned();
@@ -653,22 +682,34 @@ mod native {
                 }
             }
             LIVE_POOL_BYTES.fetch_add(RUSTLS_CONN_ESTIMATE_BYTES, Ordering::Relaxed);
-            Ok(Self { stream: rustls::StreamOwned::new(conn, tcp) })
+            Ok(Self {
+                stream: rustls::StreamOwned::new(conn, tcp),
+            })
         }
 
         /// Underlying TCP socket handle (stable for the lifetime of this stream).
-        pub fn tcp(&self) -> &std::net::TcpStream { self.stream.get_ref() }
+        pub fn tcp(&self) -> &std::net::TcpStream {
+            self.stream.get_ref()
+        }
         /// True when rustls has encrypted records waiting to flush to the underlying TCP socket.
-        pub fn wants_write(&self) -> bool { self.stream.conn.wants_write() }
+        pub fn wants_write(&self) -> bool {
+            self.stream.conn.wants_write()
+        }
     }
 
     impl Read for TlsTcpStream {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> { self.stream.read(buf) }
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.stream.read(buf)
+        }
     }
 
     impl Write for TlsTcpStream {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> { self.stream.write(buf) }
-        fn flush(&mut self) -> std::io::Result<()> { self.stream.flush() }
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.stream.write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.stream.flush()
+        }
     }
 }
 

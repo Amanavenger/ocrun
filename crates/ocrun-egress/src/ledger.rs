@@ -39,7 +39,10 @@ pub fn bucket_key(ip: &str) -> Option<String> {
         Ok(std::net::IpAddr::V4(v4)) => Some(v4.to_string()),
         Ok(std::net::IpAddr::V6(v6)) => {
             let segments = v6.segments();
-            Some(format!("{:x}:{:x}:{:x}:{:x}::/64", segments[0], segments[1], segments[2], segments[3]))
+            Some(format!(
+                "{:x}:{:x}:{:x}:{:x}::/64",
+                segments[0], segments[1], segments[2], segments[3]
+            ))
         }
         Err(_) => None,
     }
@@ -51,7 +54,10 @@ pub fn bucket_key(ip: &str) -> Option<String> {
 pub fn quota_reset_at(now_ms: i64) -> i64 {
     let secs = now_ms.div_euclid(1000);
     let day_start = secs.div_euclid(86_400) * 86_400;
-    day_start.saturating_add(86_400).saturating_mul(1000).saturating_add(QUOTA_GRACE_MS)
+    day_start
+        .saturating_add(86_400)
+        .saturating_mul(1000)
+        .saturating_add(QUOTA_GRACE_MS)
 }
 
 /// Non-reversible candidate key for cooldown tracking: FNV-1a 64-bit over the resolved URL so
@@ -92,8 +98,12 @@ pub struct Ledger {
 
 impl Ledger {
     pub fn load(path: &Path) -> Self {
-        let Ok(text) = std::fs::read_to_string(path) else { return Self::default() };
-        let Ok(value) = serde_json::from_str::<Value>(&text) else { return Self::default() };
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&text) else {
+            return Self::default();
+        };
         let mut ledger = Self::default();
         if let Some(buckets) = value.get("buckets").and_then(Value::as_object) {
             for (key, item) in buckets {
@@ -152,9 +162,11 @@ impl Ledger {
                 }),
             );
         }
-        let body = json!({ "version": 1, "buckets": buckets, "candidates": candidates }).to_string();
+        let body =
+            json!({ "version": 1, "buckets": buckets, "candidates": candidates }).to_string();
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("could not create the ledger folder: {e}"))?;
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("could not create the ledger folder: {e}"))?;
         }
         let tmp = path.with_extension("json.tmp");
         if std::fs::write(&tmp, &body).is_ok() && std::fs::rename(&tmp, path).is_ok() {
@@ -178,11 +190,15 @@ impl Ledger {
                 .map(|(key, state)| (key.clone(), state.last_seen_ms))
                 .collect();
             entries.sort_by_key(|a| std::cmp::Reverse(a.1));
-            let keep: std::collections::BTreeSet<String> =
-                entries.into_iter().take(MAX_BUCKETS).map(|(key, _)| key).collect();
+            let keep: std::collections::BTreeSet<String> = entries
+                .into_iter()
+                .take(MAX_BUCKETS)
+                .map(|(key, _)| key)
+                .collect();
             self.buckets.retain(|key, _| keep.contains(key));
         }
-        self.candidates.retain(|_, state| state.cooldown_until_ms > now);
+        self.candidates
+            .retain(|_, state| state.cooldown_until_ms > now);
         if self.candidates.len() > MAX_CANDIDATES {
             let mut entries: Vec<(String, i64)> = self
                 .candidates
@@ -190,8 +206,11 @@ impl Ledger {
                 .map(|(key, state)| (key.clone(), state.last_failure_ms))
                 .collect();
             entries.sort_by_key(|a| std::cmp::Reverse(a.1));
-            let keep: std::collections::BTreeSet<String> =
-                entries.into_iter().take(MAX_CANDIDATES).map(|(key, _)| key).collect();
+            let keep: std::collections::BTreeSet<String> = entries
+                .into_iter()
+                .take(MAX_CANDIDATES)
+                .map(|(key, _)| key)
+                .collect();
             self.candidates.retain(|key, _| keep.contains(key));
         }
     }
@@ -204,10 +223,16 @@ impl Ledger {
     pub fn bucket_cooling_reason(&self, key: &str, now: i64) -> Option<String> {
         let state = self.buckets.get(key)?;
         if state.blocked_until_ms > now {
-            return Some(format!("IP-reputation quarantine until {}", crate_label(state.blocked_until_ms)));
+            return Some(format!(
+                "IP-reputation quarantine until {}",
+                crate_label(state.blocked_until_ms)
+            ));
         }
         if state.quota_until_ms > now {
-            return Some(format!("quota-exhausted until {}", crate_label(state.quota_until_ms)));
+            return Some(format!(
+                "quota-exhausted until {}",
+                crate_label(state.quota_until_ms)
+            ));
         }
         None
     }
@@ -218,7 +243,8 @@ impl Ledger {
         state.blocked_until_ms = 0;
         state.last_works_ms = now;
         state.last_seen_ms = now;
-        self.candidates.retain(|_, item| item.cooldown_until_ms > now);
+        self.candidates
+            .retain(|_, item| item.cooldown_until_ms > now);
     }
 
     pub fn mark_quota(&mut self, key: &str, now: i64) {
@@ -242,7 +268,9 @@ impl Ledger {
     }
 
     pub fn candidate_cooling(&self, key: &str, now: i64) -> bool {
-        self.candidates.get(key).is_some_and(|state| state.cooldown_until_ms > now)
+        self.candidates
+            .get(key)
+            .is_some_and(|state| state.cooldown_until_ms > now)
     }
 
     /// Records a transport failure for one candidate and returns its cooldown deadline.
@@ -272,7 +300,10 @@ impl Ledger {
 fn query_candidate_limit(key: &str, item: &Value, ledger: &mut Ledger) {
     let state = CandidateState {
         cooldown_until_ms: item["cooldownUntil"].as_i64().unwrap_or(0),
-        failures: item["failures"].as_u64().unwrap_or(0).min(u64::from(u32::MAX)) as u32,
+        failures: item["failures"]
+            .as_u64()
+            .unwrap_or(0)
+            .min(u64::from(u32::MAX)) as u32,
         last_failure_ms: item["lastFailure"].as_i64().unwrap_or(0),
     };
     if state.cooldown_until_ms > 0 || state.failures > 0 || state.last_failure_ms > 0 {
@@ -311,10 +342,7 @@ mod tests {
             bucket_key("2001:db8:1:2:1111:2222:3333:4444").as_deref(),
             Some("2001:db8:1:2::/64")
         );
-        assert_ne!(
-            bucket_key("2001:db8:1:2::1"),
-            bucket_key("2001:db8:1:3::1")
-        );
+        assert_ne!(bucket_key("2001:db8:1:2::1"), bucket_key("2001:db8:1:3::1"));
         assert!(bucket_key("not an ip").is_none());
     }
 
@@ -323,13 +351,17 @@ mod tests {
         // 2026-12-25 23:50:00 UTC
         let now = 1_798_236_600_000;
         let until = quota_reset_at(now);
-        assert_eq!(until, (now.div_euclid(86_400_000) + 1) * 86_400_000 + QUOTA_GRACE_MS);
+        assert_eq!(
+            until,
+            (now.div_euclid(86_400_000) + 1) * 86_400_000 + QUOTA_GRACE_MS
+        );
         assert_eq!((until - now) % 60_000, 0);
     }
 
     #[test]
     fn ledger_marks_buckets_and_candidates_and_persists() {
-        let path = std::env::temp_dir().join(format!("ocrun-ledger-test-{}.json", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("ocrun-ledger-test-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let now = now_ms();
         let mut ledger = Ledger::load(&path);
@@ -338,18 +370,37 @@ mod tests {
         let first = ledger.mark_candidate_failure(&candidate_key("http://a:8080"), now);
         let second = ledger.mark_candidate_failure(&candidate_key("http://a:8080"), now);
         assert!(second > first);
-        assert!(ledger.bucket_cooling_reason("203.0.113.9", now + 1000).is_some());
-        assert!(ledger.bucket_cooling_reason("198.51.100.7", now + 23 * 3_600_000).is_some());
-        assert!(ledger.bucket_cooling_reason("198.51.100.7", now + 25 * 3_600_000).is_none());
+        assert!(
+            ledger
+                .bucket_cooling_reason("203.0.113.9", now + 1000)
+                .is_some()
+        );
+        assert!(
+            ledger
+                .bucket_cooling_reason("198.51.100.7", now + 23 * 3_600_000)
+                .is_some()
+        );
+        assert!(
+            ledger
+                .bucket_cooling_reason("198.51.100.7", now + 25 * 3_600_000)
+                .is_none()
+        );
         assert!(ledger.candidate_cooling(&candidate_key("http://a:8080"), now + 1000));
         ledger.save(&path).unwrap();
         let loaded = Ledger::load(&path);
         assert_eq!(loaded.buckets["203.0.113.9"], ledger.buckets["203.0.113.9"]);
-        assert_eq!(loaded.buckets["198.51.100.7"], ledger.buckets["198.51.100.7"]);
+        assert_eq!(
+            loaded.buckets["198.51.100.7"],
+            ledger.buckets["198.51.100.7"]
+        );
         assert!(loaded.candidate_cooling(&candidate_key("http://a:8080"), now + 1000));
         // A fresh verified Works clears the bucket exhaustions.
         ledger.mark_works("203.0.113.9", now + 1000);
-        assert!(ledger.bucket_cooling_reason("203.0.113.9", now + 1000).is_none());
+        assert!(
+            ledger
+                .bucket_cooling_reason("203.0.113.9", now + 1000)
+                .is_none()
+        );
         let _ = std::fs::remove_file(&path);
     }
 
@@ -359,7 +410,11 @@ mod tests {
         let mut ledger = Ledger::default();
         ledger.mark_quota("203.0.113.9", now);
         let until = quota_reset_at(now);
-        assert!(ledger.bucket_cooling_reason("203.0.113.9", until - 1).is_some());
+        assert!(
+            ledger
+                .bucket_cooling_reason("203.0.113.9", until - 1)
+                .is_some()
+        );
         assert!(ledger.bucket_cooling_reason("203.0.113.9", until).is_none());
         // Transport failures are scoped to a candidate only.
         let before = ledger.buckets.clone();

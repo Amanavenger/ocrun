@@ -1,0 +1,400 @@
+#![allow(unused_imports)]
+use crate::*;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use ocrun_egress::gateway::Gateway;
+use ocrun_egress::ledger::{CANDIDATE_MAX_COOLDOWN_MS, Ledger, bucket_key, candidate_key, now_ms};
+use ocrun_egress::pool::ProxyPool;
+use ocrun_egress::proxy::ProxySpec;
+use rusqlite::{Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+#[cfg(unix)]
+use std::sync::atomic::AtomicI32;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+#[cfg(unix)]
+#[derive(Debug)]
+pub(crate) struct ClaimedControlListener {
+    listener: std::os::unix::net::UnixListener,
+    lock_file: fs::File,
+}
+
+#[cfg(unix)]
+pub(crate) struct ControlSocketCleanup(pub(crate) PathBuf);
+
+#[cfg(unix)]
+impl Drop for ControlSocketCleanup {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn ensure_control_socket_unowned(socket: &Path) -> Result<(), String> {
+    use std::os::unix::net::UnixStream;
+    if socket.exists() && UnixStream::connect(socket).is_ok() {
+        return Err("another ocrun session already owns ctl.sock".into());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn bind_control_listener(socket: &Path) -> Result<ClaimedControlListener, String> {
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    let lock_path = socket.with_extension("lock");
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| format!("could not claim control socket: {e}"))?;
+    set_private(&lock_path);
+    if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        if socket.exists() && UnixStream::connect(socket).is_ok() {
+            return Err("another ocrun session already owns ctl.sock".into());
+        }
+        return Err("another ocrun session already owns ctl.sock".into());
+    }
+    ensure_control_socket_unowned(socket)?;
+    if socket.exists() {
+        fs::remove_file(socket)
+            .map_err(|e| format!("could not remove stale control socket: {e}"))?;
+    }
+    let listener =
+        UnixListener::bind(socket).map_err(|e| format!("could not create control socket: {e}"))?;
+    set_private(socket);
+    Ok(ClaimedControlListener {
+        listener,
+        lock_file,
+    })
+}
+
+#[cfg(unix)]
+pub(crate) fn claim_control_before_stop(
+    socket: &Path,
+    stop: impl FnOnce(),
+) -> Result<ClaimedControlListener, String> {
+    let listener = bind_control_listener(socket)?;
+    stop();
+    Ok(listener)
+}
+
+#[cfg(unix)]
+#[cfg(test)]
+pub(crate) fn start_control(
+    base: PathBuf,
+    socket: PathBuf,
+    stop: Arc<AtomicBool>,
+    gateway: Option<Arc<Gateway>>,
+    config: Config,
+    managed_usque: Arc<Mutex<Option<ManagedUsque>>>,
+) -> Result<thread::JoinHandle<()>, String> {
+    let listener = bind_control_listener(&socket)?;
+    start_control_with_listener(base, socket, stop, gateway, config, managed_usque, listener)
+}
+
+#[cfg(unix)]
+pub(crate) fn start_control_with_listener(
+    base: PathBuf,
+    socket: PathBuf,
+    stop: Arc<AtomicBool>,
+    gateway: Option<Arc<Gateway>>,
+    config: Config,
+    managed_usque: Arc<Mutex<Option<ManagedUsque>>>,
+    claimed: ClaimedControlListener,
+) -> Result<thread::JoinHandle<()>, String> {
+    let cleanup_socket = socket.clone();
+    let ClaimedControlListener {
+        listener,
+        lock_file,
+    } = claimed;
+    let thread = thread::Builder::new().name("ocrun-control".into()).spawn(move || {
+        let _lock_file = lock_file;
+        let mut live_config = config;
+        while !stop.load(Ordering::Acquire) {
+            let (stream, _) = match listener.accept() {
+                Ok(accepted) => accepted,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            if stop.load(Ordering::Acquire) { break; }
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_ok() {
+                let request: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+                let method = request["method"].as_str().unwrap_or("");
+                if let Some(route) = request.get("config") {
+                    if let Some(routing) = route["routing"].as_bool() { live_config.routing = routing; }
+                    if let Some(backend) = route["backend"].as_str() {
+                        live_config.backend = match backend {
+                            "warp" => Backend::Warp,
+                            "tor" => Backend::Tor,
+                            "proxy" => Backend::Proxy,
+                            "wireguard" => Backend::Wireguard,
+                            "usque" => Backend::Usque,
+                            _ => live_config.backend,
+                        };
+                    }
+                    if let Some(proxy) = route["proxyActive"].as_str() { live_config.proxy_active = proxy.to_owned(); }
+                }
+                let answer = match method {
+                    "status" => json!({"ok":true,"backend":live_config.backend.to_string(),"generation":gateway.as_ref().map_or(0, |g| g.generation()),"connections":gateway.as_ref().map_or(0, |g| g.connection_count()),"oldConnections":gateway.as_ref().map_or(0, |g| g.old_connection_count()),"port":gateway.as_ref().map(|g| g.port())}),
+                    "swap" | "swap_direct" => match gateway.as_ref() {
+                        Some(g) if method == "swap_direct" || request["upstream"].as_str() == Some("direct") || request["upstream"].is_null() => json!({"ok":true,"generation":g.set_direct()}),
+                        Some(g) => match request["upstream"].as_str().ok_or_else(|| "upstream is missing".to_owned()).and_then(ProxySpec::parse) { Ok(spec) => json!({"ok":true,"generation":g.set_upstream(spec)}), Err(e) => json!({"ok":false,"error":e}) },
+                        None => json!({"ok":false,"error":"gateway is not active"}),
+                    },
+                    "probe" => {
+                        let mut probe_config = live_config.clone();
+                        if let Some(model) = request["model"].as_str() {
+                            probe_config.probe_model = model.to_owned();
+                        }
+                        let probe = match gateway.as_ref() {
+                            Some(gateway) => run_probe_via_live_gateway(&base, &probe_config, gateway),
+                            None => run_probe(&base, &probe_config),
+                        };
+                        match probe.and_then(|(usage, _)| record_usage(&base, &probe_config, usage).map(|()| usage)) {
+                            Ok(usage) => json!({"ok":true,"verdict":usage.label()}),
+                            Err(error) => json!({"ok":false,"error":error}),
+                        }
+                    },
+                    "rotate" => match rotate_impl(
+                        &base,
+                        &mut live_config,
+                        None,
+                        request["force"].as_bool().unwrap_or(false),
+                        gateway.as_ref(),
+                        Some(&managed_usque),
+                    ) {
+                        Ok(outcome) => rotation_control_response(
+                            live_config.backend,
+                            gateway.as_ref().map_or(0, |g| g.generation()),
+                            outcome,
+                        ),
+                        Err(error) => json!({"ok":false,"error":error}),
+                    },
+                    _ => json!({"ok":false,"error":"unknown method"}),
+                };
+                let _ = writeln!(reader.get_mut(), "{answer}");
+            }
+        }
+        let _ = fs::remove_file(socket);
+    });
+    match thread {
+        Ok(handle) => Ok(handle),
+        Err(error) => {
+            let _ = fs::remove_file(cleanup_socket);
+            Err(format!("could not start control server: {error}"))
+        }
+    }
+}
+#[cfg(not(unix))]
+pub(crate) fn start_control(
+    _: PathBuf,
+    _: PathBuf,
+    _: Arc<AtomicBool>,
+    _: Option<Arc<Gateway>>,
+    _: Config,
+    _: Arc<Mutex<Option<ManagedUsque>>>,
+) -> Result<thread::JoinHandle<()>, String> {
+    Err("control socket requires Unix domain sockets".into())
+}
+
+#[cfg(unix)]
+pub(crate) fn ctl_request(path: &Path, request: Value) -> Result<Value, String> {
+    ctl_request_with_timeout(path, request, CTL_TIMEOUT)
+}
+#[cfg(unix)]
+pub(crate) fn ctl_request_with_timeout(
+    path: &Path,
+    request: Value,
+    timeout: Duration,
+) -> Result<Value, String> {
+    use std::os::unix::net::UnixStream;
+    let mut stream =
+        UnixStream::connect(path).map_err(|e| format!("control socket unavailable: {e}"))?;
+    stream.set_read_timeout(Some(timeout)).ok();
+    stream.set_write_timeout(Some(timeout)).ok();
+    writeln!(stream, "{request}").map_err(|e| format!("could not send control request: {e}"))?;
+    let mut line = String::new();
+    BufReader::new(stream)
+        .read_line(&mut line)
+        .map_err(|e| format!("could not read control response: {e}"))?;
+    serde_json::from_str(&line).map_err(|e| format!("invalid control response: {e}"))
+}
+#[cfg(not(unix))]
+pub(crate) fn ctl_request(_: &Path, _: Value) -> Result<Value, String> {
+    Err("control socket requires Unix domain sockets".into())
+}
+#[cfg(not(unix))]
+pub(crate) fn ctl_request_with_timeout(_: &Path, _: Value, _: Duration) -> Result<Value, String> {
+    Err("control socket requires Unix domain sockets".into())
+}
+pub(crate) fn probe(base: &Path, config: &Config) -> Result<Usage, String> {
+    probe_with_model(base, config, None)
+}
+
+pub(crate) fn probe_with_model(
+    base: &Path,
+    config: &Config,
+    model: Option<&str>,
+) -> Result<Usage, String> {
+    let socket = base.join("ctl.sock");
+    match ctl_request_with_timeout(
+        &socket,
+        json!({"method":"probe","model":model}),
+        CTL_LONG_TIMEOUT,
+    ) {
+        Ok(response) => {
+            if response["ok"].as_bool() != Some(true) {
+                return Err(response["error"]
+                    .as_str()
+                    .unwrap_or("live probe failed")
+                    .to_owned());
+            }
+            usage_from_label(response["verdict"].as_str().unwrap_or(""))
+                .ok_or_else(|| "live probe returned an unknown verdict".into())
+        }
+        Err(error) if error.starts_with("control socket unavailable:") => {
+            let mut probe_config = config.clone();
+            if let Some(model) = model {
+                probe_config.probe_model = model.to_owned();
+            }
+            let (usage, _) = run_probe(base, &probe_config)?;
+            record_usage(base, &probe_config, usage)?;
+            Ok(usage)
+        }
+        Err(error) => Err(error),
+    }
+}
+pub(crate) fn usage_from_label(label: &str) -> Option<Usage> {
+    match label {
+        "Works" => Some(Usage::Works),
+        "QuotaLimited" => Some(Usage::QuotaLimited),
+        "IpBlocked" => Some(Usage::IpBlocked),
+        "NonIpRefusal" => Some(Usage::NonIpRefusal),
+        "Unverified" => Some(Usage::Unverified),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn rotate(
+    base: &Path,
+    config: &mut Config,
+    force: Option<Backend>,
+) -> Result<(), String> {
+    rotate_with_force(base, config, force, false)
+}
+
+pub(crate) fn rotate_with_force(
+    base: &Path,
+    config: &mut Config,
+    force_backend: Option<Backend>,
+    force_rotation: bool,
+) -> Result<(), String> {
+    let socket = base.join("ctl.sock");
+    let should_forward = if let Some(force_backend) = force_backend {
+        ctl_request(&socket, json!({"method":"status"}))
+            .ok()
+            .and_then(|status| {
+                status["backend"]
+                    .as_str()
+                    .and_then(|name| Backend::from_str(name, true).ok())
+            })
+            == Some(force_backend)
+    } else {
+        true
+    };
+    if should_forward {
+        match ctl_request_with_timeout(
+            &socket,
+            json!({"method":"rotate","force":force_rotation}),
+            CTL_LONG_TIMEOUT,
+        ) {
+            Ok(response) => {
+                if response["ok"].as_bool() != Some(true) {
+                    return Err(response["error"]
+                        .as_str()
+                        .unwrap_or("live rotation failed")
+                        .to_owned());
+                }
+                let backend = response["backend"]
+                    .as_str()
+                    .and_then(|name| Backend::from_str(name, true).ok())
+                    .unwrap_or_else(|| force_backend.unwrap_or(config.backend));
+                let rotated = response["rotated"].as_bool().unwrap_or(true);
+                let generation = response["generation"].as_u64();
+                let purged = response["purged"].as_bool().unwrap_or(false);
+                let warning = response["warning"].as_str();
+                print_rotation_result(backend, rotated, generation);
+                print_rotation_messages(purged, warning);
+                return Ok(());
+            }
+            Err(error) if error.starts_with("control socket unavailable:") => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let outcome = rotate_impl(base, config, force_backend, force_rotation, None, None)?;
+    print_rotation_result(config.backend, outcome.rotated, None);
+    print_rotation_messages(outcome.identity_purged, outcome.warning.as_deref());
+    Ok(())
+}
+
+pub(crate) fn swap_live_route(
+    base: &Path,
+    config: &Config,
+    live: Option<&Arc<Gateway>>,
+) -> Result<(), String> {
+    if config.backend == Backend::Usque {
+        return Ok(());
+    }
+    let upstream = if config.routing {
+        proxy_for(config)?
+    } else {
+        None
+    };
+    if let Some(gateway) = live {
+        if let Some(spec) = upstream {
+            gateway.set_upstream(spec);
+        } else {
+            gateway.set_direct();
+        }
+        return Ok(());
+    }
+    let socket = base.join("ctl.sock");
+    if !socket.exists() {
+        return Ok(());
+    }
+    let route_config = json!({
+        "backend": config.backend.to_string(),
+        "routing": config.routing,
+        "proxyActive": config.proxy_active,
+    });
+    let request = match upstream {
+        Some(spec) => json!({"method":"swap","upstream":spec.url(),"config":route_config}),
+        None => json!({"method":"swap_direct","config":route_config}),
+    };
+    match ctl_request(&socket, request) {
+        Ok(response) if response["ok"].as_bool() == Some(true) => Ok(()),
+        Ok(response) => Err(response["error"]
+            .as_str()
+            .unwrap_or("live gateway refused route swap")
+            .to_owned()),
+        Err(_) => {
+            let _ = fs::remove_file(socket);
+            Ok(())
+        }
+    }
+}
