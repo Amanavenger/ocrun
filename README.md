@@ -2,7 +2,7 @@
 
 `ocrun` is a macOS and Linux CLI wrapper for a system-installed OpenCode v2 CLI. It isolates OpenCode's configuration, data, state, and cache under `~/.local/share/ocrun/engine/` by setting the `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, and `XDG_CACHE_HOME` environment variables. Set `OCRUN_HOME` to choose another private state root.
 
-When routing is enabled, `ocrun` sends OpenCode traffic through a local gateway using the selected backend. The backend is selected with `ocrun backend` and routing is enabled or disabled with `ocrun routing on|off`. `ocrun run` owns the gateway and any session-scoped `usque` SOCKS child and cleans them up when the session exits. `ocrun --direct run -- ...` bypasses the gateway for that session.
+When routing is enabled, `ocrun` sends OpenCode traffic through a local gateway using the selected backend. The backend is selected with `ocrun backend` and routing is enabled or disabled with `ocrun routing on|off`. `ocrun run` owns the gateway and any session-scoped `usque` SOCKS child and cleans them up when the session exits. `ocrun --direct run -- ...` bypasses the gateway for that session. OpenCode's managed service port is persisted under the isolated XDG config and automatically moved to an available loopback port other than the system default `49374`, allowing `ocrun` to coexist with a separately running system OpenCode service.
 
 During a normal running session, a private Unix-domain control socket named `ctl.sock` is created under the `ocrun` state root. CLI commands use it for live status, probes, rotation, and upstream swaps without restarting OpenCode. The socket is removed when the session exits; it is not available outside a running session.
 
@@ -63,11 +63,12 @@ ocrun tor [--port PORT] [--control-port PORT] [--password PASSWORD]
 ocrun wg <wireguard-config>
 ocrun status [--json]
 ocrun probe [--model MODEL | --set-model MODEL]
-ocrun models [--all] [--refresh] [--json]
-ocrun models keep|hide|show <MODEL_ID...>
-ocrun models tag <MODEL_ID> <LABEL>
-ocrun models reset
-ocrun bench [--models <ID,...> | --all-free] [--timeout SECS] [--json]
+ocrun models [--provider PROVIDER] [--all | --free] [--refresh] [--json]
+ocrun models [--provider PROVIDER] keep|hide|show <MODEL_ID...>
+ocrun models [--provider PROVIDER] tag <MODEL_ID> <LABEL>
+ocrun models [--provider PROVIDER] reset
+ocrun models hide-provider|show-provider <PROVIDER>
+ocrun bench [--models <ID,...> | --all-free] [--timeout SECS] [--verbose] [--json]
 ocrun rotate [--force] [--force-backend BACKEND]
 ocrun ledger [clear]
 ocrun repair
@@ -85,13 +86,21 @@ Probe requests use the `probeModel` setting in `egress.json`, stored under `OCRU
 }
 ```
 
-`ocrun models` lists the OpenCode provider catalog, filtering to zero-cost models by default; `--all` includes paid models and `--refresh` asks OpenCode to refresh its model cache. `keep`, `hide`, `show`, `tag`, and `reset` manage model visibility and display names under the isolated OpenCode config while preserving other providers and unrelated settings.
+`ocrun models` queries OpenCode v2 with `opencode models --standalone` and filters the returned catalog by provider. The default provider is `opencode`; for `opencode` and `kilo`, free models are shown by default, while other providers show all models by default. Use `--all` to include paid models or `--free` to filter any provider to free models. Free detection recognizes `:free`, `-free`, `/free`, and zero-cost catalog metadata. `--refresh` clears ocrun's isolated model cache before querying. Model IDs with nested slashes are preserved exactly.
 
-`ocrun bench` runs three deterministic coding, strict-JSON, and logic checks against one or more models. With no model list, it benchmarks the configured free probe model when available; `--all-free` benchmarks every enabled free catalog model. Results include per-model score, latency, and quota/network status. Use `--timeout` to set the timeout in seconds per prompt.
+The `keep`, `hide`, `show`, `tag`, and `reset` actions manage model visibility and display names only under the selected provider in the isolated OpenCode config; `keep` applies against that provider's full catalog and rejects unknown IDs. `hide-provider` and `show-provider` add or remove the matching provider-use deny policy. These edits preserve unrelated settings and other providers.
+
+`ocrun bench` runs three deterministic coding/aliasing, exact-schema JSON, and circular-queue checks against one or more models. Use `--models ID,...` to choose models or `--all-free` to benchmark every enabled free catalog model; without either, it tries the configured free probe model. Results include per-model score, per-check pass/fail, latency, and quota/network status. `--verbose` shows extracted response snippets, `--json` emits structured check results, and `--timeout` sets the timeout in seconds per prompt.
 
 `ocrun purge` removes the isolated OpenCode free identity after saving a backup. `--include-global` explicitly opts into the legacy global OpenCode data directory; otherwise global OpenCode state is left untouched.
 
-Tagged `v*.*.*` releases are built for Apple Silicon macOS and x86_64 Linux. Download the archive and `SHA256SUMS.txt` from the [GitHub Releases](https://github.com/Amanavenger/ocrun/releases) page.
+Tagged `v*.*.*` releases are verified on macOS and Linux before packaging, then published for Apple Silicon macOS and x86_64 Linux with `SHA256SUMS.txt`. Download the archive from the [GitHub Releases](https://github.com/Amanavenger/ocrun/releases) page. On Apple Silicon macOS, if replacing an existing local binary fails with a Mach-O signature `Killed: 9`, remove it before installing the new build:
+
+```sh
+rm -f ~/.cargo/bin/ocrun && install -m 755 target/release/ocrun ~/.cargo/bin/ocrun
+```
+
+The opt-in live OpenCode CLI contract tests use temporary isolated profiles and can be run with `cargo test -p ocrun-cli -- --ignored`; they require the real `opencode` executable to be installed.
 
 ## License and attribution
 

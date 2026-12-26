@@ -13,17 +13,17 @@ const BENCH_TIMEOUT_MAX_SECS: u64 = 300;
 const BENCH_PROMPTS: [BenchPrompt; 3] = [
     BenchPrompt {
         name: "Bug/trace",
-        text: "What exact value is printed? Respond with the output only.\n\nconst values = [4, 7];\nlet total = 0;\nfor (let i = 0; i <= values.length; i++) total += values[i];\nconsole.log(total);",
+        text: "What exact value is printed? Reply with only the final stdout line.\n\nconst values = [1, 2, 3];\nconst alias = values;\nvalues.splice(1, 1, values.pop() + alias[0]);\nconsole.log(values.join(\",\"));",
         grader: grade_bug_trace,
     },
     BenchPrompt {
         name: "Strict JSON",
-        text: "Return exactly one JSON object, with no markdown or surrounding text. It must have exactly these keys and values: answer is the number 42, and valid is true.",
+        text: "Transform these records: [{\"name\":\"pear\",\"qty\":2,\"active\":true},{\"name\":\"plum\",\"qty\":5,\"active\":false},{\"name\":\"fig\",\"qty\":3,\"active\":true}]. Return only a JSON object with exactly these five keys: activeNames (active names in input order), totalQty (sum of all qty), activeCount (number of active records), hasInactive (boolean), summary (object with firstActive and maxQty, where maxQty is the largest qty in all records). Do not include markdown.",
         grader: grade_strict_json,
     },
     BenchPrompt {
         name: "Logic",
-        text: "All glips are norks. No norks are blens. Can any glip be a blen? Respond with exactly one word: YES or NO.",
+        text: "A circular queue has capacity 5 and slots indexed 0 through 4. Its slots are [C, empty, empty, A, B], head=3, length=3, so its logical contents are A,B,C. Dequeue twice, then enqueue D and E. Dequeue advances head modulo 5; enqueue writes at (head + length) modulo 5. What are the final logical contents and final head index? Reply with exactly CONTENTS|HEAD, for example X,Y|2.",
         grader: grade_logic,
     },
 ];
@@ -492,11 +492,11 @@ fn final_answer_line(output: &str) -> String {
         .to_owned()
 }
 
-fn grade_bug_trace(output: &str) -> bool {
-    final_answer_line(output).eq_ignore_ascii_case("NaN")
+pub(crate) fn grade_bug_trace(output: &str) -> bool {
+    final_answer_line(output).eq_ignore_ascii_case("1,4")
 }
 
-fn grade_strict_json(output: &str) -> bool {
+pub(crate) fn grade_strict_json(output: &str) -> bool {
     let body = strip_code_fence(&strip_ansi(output));
     let Ok(value) = serde_json::from_str::<Value>(body.trim()) else {
         return false;
@@ -504,18 +504,27 @@ fn grade_strict_json(output: &str) -> bool {
     let Some(object) = value.as_object() else {
         return false;
     };
-    object.len() == 2
-        && object.get("answer") == Some(&json!(42))
-        && object.get("valid") == Some(&Value::Bool(true))
+    let Some(summary) = object.get("summary").and_then(Value::as_object) else {
+        return false;
+    };
+    object.len() == 5
+        && object.get("activeNames") == Some(&json!(["pear", "fig"]))
+        && object.get("totalQty") == Some(&json!(10))
+        && object.get("activeCount") == Some(&json!(2))
+        && object.get("hasInactive") == Some(&Value::Bool(true))
+        && summary.len() == 2
+        && summary.get("firstActive") == Some(&json!("pear"))
+        && summary.get("maxQty") == Some(&json!(5))
 }
 
-fn grade_logic(output: &str) -> bool {
-    let answer = final_answer_line(output);
-    let normalized = answer
+pub(crate) fn grade_logic(output: &str) -> bool {
+    let normalized = final_answer_line(output)
         .chars()
-        .filter(|character| !character.is_whitespace() && !character.is_ascii_punctuation())
+        .filter(|character| !character.is_whitespace())
         .collect::<String>();
-    normalized.eq_ignore_ascii_case("NO")
+    normalized
+        .trim_end_matches(['.', '?', '!'])
+        .eq_ignore_ascii_case("C,D,E|0")
 }
 
 #[cfg(test)]
@@ -534,32 +543,34 @@ mod tests {
 
     #[test]
     fn bug_trace_grader_accepts_only_the_final_expected_output_line() {
-        assert!(grade_bug_trace("NaN"));
-        assert!(grade_bug_trace(" ```text\nNaN\n``` "));
-        assert!(grade_bug_trace("`NaN`"));
-        assert!(!grade_bug_trace("NaN due to an off-by-one bug"));
-        assert!(!grade_bug_trace("11"));
+        assert!(grade_bug_trace("1,4"));
+        assert!(grade_bug_trace(" ```text\n1,4\n``` "));
+        assert!(grade_bug_trace("`1,4`"));
+        assert!(!grade_bug_trace("1,5"));
+        assert!(!grade_bug_trace("The output is 1,4"));
     }
 
     #[test]
     fn strict_json_grader_accepts_raw_or_fenced_exact_schema() {
-        assert!(grade_strict_json("{\"answer\":42,\"valid\":true}"));
-        assert!(grade_strict_json(
-            "```json\n{\"answer\":42,\"valid\":true}\n```"
-        ));
-        assert!(!grade_strict_json("{\"answer\":41,\"valid\":true}"));
+        let expected = r#"{"activeNames":["pear","fig"],"totalQty":10,"activeCount":2,"hasInactive":true,"summary":{"firstActive":"pear","maxQty":5}}"#;
+        assert!(grade_strict_json(expected));
+        assert!(grade_strict_json(&format!("```json\n{expected}\n```")));
+        assert!(!grade_strict_json(&expected.replace("10", "9")));
         assert!(!grade_strict_json(
-            "{\"answer\":42,\"valid\":true,\"extra\":false}"
+            r#"{"activeNames":["pear","fig"],"totalQty":10,"activeCount":2,"hasInactive":true,"summary":{"firstActive":"pear","maxQty":5},"extra":0}"#
+        ));
+        assert!(!grade_strict_json(
+            r#"{"activeNames":["pear","fig"],"totalQty":10,"activeCount":2,"hasInactive":true,"summary":{"firstActive":"pear"}}"#
         ));
         assert!(!grade_strict_json("not json"));
     }
 
     #[test]
     fn logic_grader_normalizes_the_final_answer_line() {
-        assert!(grade_logic("NO"));
-        assert!(grade_logic("Reasoning omitted\n  nO?!  "));
-        assert!(!grade_logic("No, because glips are norks."));
-        assert!(!grade_logic("YES"));
+        assert!(grade_logic("C,D,E|0"));
+        assert!(grade_logic("Reasoning omitted\n  c, d, e | 0.  "));
+        assert!(!grade_logic("C,D,E|1"));
+        assert!(!grade_logic("C,D|0"));
     }
 
     #[test]
@@ -568,19 +579,20 @@ mod tests {
 {"type":"reasoning","part":{"type":"reasoning","text":"ignore this"}}
 {"type":"text","messageID":"intermediate","part":{"type":"text","text":"wrong"}}
 {"type":"step_start","messageID":"final"}
-{"type":"text","messageID":"final","part":{"type":"text","text":"\u001b[32mNa"}}
-{"type":"text","messageID":"final","part":{"type":"text","text":"N\u001b[0m"}}
+{"type":"text","messageID":"final","part":{"type":"text","text":"\u001b[32m1,"}}
+{"type":"text","messageID":"final","part":{"type":"text","text":"4\u001b[0m"}}
 {"type":"tool","part":{"type":"tool","text":"ignore this too"}}
 {"type":"step_finish","reason":"stop"}"#;
         let answer = extract_assistant_text(captured);
-        assert_eq!(answer, "NaN");
+        assert_eq!(answer, "1,4");
         assert!(grade_bug_trace(&answer));
     }
 
     #[test]
     fn plain_captured_output_strips_ansi_and_known_cli_chrome() {
-        let captured = "Session ID: hidden\n\u{1b}[32mNO.\u{1b}[0m\nTo continue, run something";
-        assert_eq!(extract_assistant_text(captured), "NO.");
+        let captured =
+            "Session ID: hidden\n\u{1b}[32mC, D, E | 0.\u{1b}[0m\nTo continue, run something";
+        assert_eq!(extract_assistant_text(captured), "C, D, E | 0.");
         assert!(grade_logic(&extract_assistant_text(captured)));
     }
 
@@ -594,12 +606,12 @@ mod tests {
             checks: vec![BenchCheck {
                 prompt: "Bug/trace".into(),
                 passed: true,
-                response: "NaN".into(),
+                response: "1,4".into(),
             }],
         };
         let value = serde_json::to_value(result).unwrap();
         assert_eq!(value["checks"][0]["passed"], true);
-        assert_eq!(value["checks"][0]["response"], "NaN");
+        assert_eq!(value["checks"][0]["response"], "1,4");
     }
 
     #[test]

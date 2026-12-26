@@ -4,11 +4,96 @@ use ocrun_egress::gateway::Gateway;
 use rusqlite::Connection;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+static OPENCODE_CONTRACT_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(unix)]
+struct OpenCodeContractProfile {
+    base: PathBuf,
+    cleaned: bool,
+}
+
+#[cfg(unix)]
+impl OpenCodeContractProfile {
+    fn new() -> Self {
+        let sequence = OPENCODE_CONTRACT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let base = PathBuf::from("/tmp").join(format!("oc{:x}{:x}", std::process::id(), sequence));
+        ensure_dirs(&base).expect("create temporary isolated OpenCode profile");
+        ensure_isolated_service_port(&base).expect("assign an isolated service port");
+        Self {
+            base,
+            cleaned: false,
+        }
+    }
+
+    fn run(&self, binary: &Path, args: &[&str]) -> CapturedProcess {
+        let mut command = Command::new(binary);
+        command
+            .args(args)
+            .env_clear()
+            .env("HOME", &self.base)
+            .env("OCRUN_HOME", &self.base)
+            .env("XDG_CONFIG_HOME", engine_dir(&self.base, "config"))
+            .env("XDG_DATA_HOME", engine_dir(&self.base, "data"))
+            .env("XDG_STATE_HOME", engine_dir(&self.base, "state"))
+            .env("XDG_CACHE_HOME", engine_dir(&self.base, "cache"))
+            .env("TERM", "dumb")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(path) = std::env::var_os("PATH") {
+            command.env("PATH", path);
+        }
+        run_timed_output(&mut command, Duration::from_secs(90))
+            .expect("run isolated OpenCode contract command")
+    }
+
+    fn cleanup(&mut self) {
+        let state = engine_dir(&self.base, "state").join("opencode");
+        let pids = ["service.json", "service-local.json"]
+            .iter()
+            .filter_map(|name| isolated_service_pid(&state.join(name)))
+            .collect::<Vec<_>>();
+        stop_isolated_engine(&self.base);
+        for pid in pids {
+            assert!(
+                process_name(&pid.to_string()).is_none(),
+                "temporary OpenCode service process remained after cleanup"
+            );
+        }
+        self.cleaned = true;
+        let _ = fs::remove_dir_all(&self.base);
+    }
+}
+
+#[cfg(unix)]
+impl Drop for OpenCodeContractProfile {
+    fn drop(&mut self) {
+        if !self.cleaned {
+            stop_isolated_engine(&self.base);
+            let _ = fs::remove_dir_all(&self.base);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn opencode_contract_binary() -> PathBuf {
+    resolve_opencode().expect("the ignored live contract tests require opencode")
+}
+
+#[cfg(unix)]
+fn isolated_test_port() -> u16 {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    assert_ne!(port, SYSTEM_OPENCODE_SERVICE_PORT);
+    drop(listener);
+    port
+}
+
 #[test]
 fn models_and_bench_cli_options_parse() {
     let models = Cli::try_parse_from(["ocrun", "models", "--all", "--refresh", "--json"]).unwrap();
@@ -92,6 +177,77 @@ fn models_and_bench_cli_options_parse() {
             verbose: false,
         }) if models == "one,two"
     ));
+}
+
+#[test]
+fn bench_discriminating_graders_accept_exact_answers_and_reject_near_misses() {
+    let json = r#"{"activeNames":["pear","fig"],"totalQty":10,"activeCount":2,"hasInactive":true,"summary":{"firstActive":"pear","maxQty":5}}"#;
+
+    assert!(grade_bug_trace("```text\n1,4\n```"));
+    assert!(!grade_bug_trace("1,5"));
+    assert!(grade_strict_json(json));
+    assert!(grade_strict_json(&format!("```json\n{json}\n```")));
+    assert!(!grade_strict_json(
+        r#"{"activeNames":["pear","fig"],"totalQty":10,"activeCount":2,"hasInactive":true,"summary":{"firstActive":"pear","maxQty":4}}"#
+    ));
+    assert!(grade_logic("Reasoning omitted\n c, d, e | 0! "));
+    assert!(!grade_logic("C,D,E|1"));
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires the real OpenCode CLI; uses isolated temporary XDG state"]
+fn live_opencode_models_standalone_outputs_parseable_provider_model_ids() {
+    let binary = opencode_contract_binary();
+    let mut profile = OpenCodeContractProfile::new();
+    let output = profile.run(&binary, &["models", "--standalone"]);
+    assert!(!output.timed_out, "OpenCode model catalog timed out");
+    assert!(output.status_ok, "OpenCode model catalog command failed");
+    let models = parse_catalog_output(&output.text);
+    assert!(
+        !models.is_empty(),
+        "OpenCode emitted no parseable model IDs"
+    );
+    assert!(models.iter().all(|model| {
+        model
+            .id
+            .split_once('/')
+            .is_some_and(|(provider, model_id)| !provider.is_empty() && !model_id.is_empty())
+    }));
+    profile.cleanup();
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires the real OpenCode CLI; uses isolated temporary XDG state"]
+fn live_opencode_run_help_documents_format_and_standalone() {
+    let binary = opencode_contract_binary();
+    let mut profile = OpenCodeContractProfile::new();
+    let output = profile.run(&binary, &["run", "--help"]);
+    assert!(!output.timed_out, "OpenCode run help timed out");
+    assert!(output.status_ok, "OpenCode run help command failed");
+    assert!(output.text.contains("--format"));
+    assert!(output.text.contains("--standalone"));
+    profile.cleanup();
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires the real OpenCode CLI; uses isolated temporary XDG state"]
+fn live_opencode_service_port_set_and_get_use_isolated_config() {
+    let binary = opencode_contract_binary();
+    let mut profile = OpenCodeContractProfile::new();
+    let port = isolated_test_port().to_string();
+    let set = profile.run(&binary, &["service", "set", "port", &port]);
+    assert!(!set.timed_out, "OpenCode service set port timed out");
+    assert!(set.status_ok, "OpenCode service set port failed");
+    let get = profile.run(&binary, &["service", "get", "port"]);
+    assert!(!get.timed_out, "OpenCode service get port timed out");
+    assert!(get.status_ok, "OpenCode service get port failed");
+    assert!(get.text.split_whitespace().any(|token| {
+        token.trim_matches(|character: char| !character.is_ascii_digit()) == port.as_str()
+    }));
+    profile.cleanup();
 }
 
 #[test]

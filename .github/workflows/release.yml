@@ -9,8 +9,31 @@ permissions:
   contents: read
 
 jobs:
+  verify:
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux build tools
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install --yes cmake clang
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run workspace tests
+        run: cargo test --workspace
+
   build:
     name: Build (${{ matrix.platform }})
+    needs: verify
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -68,3 +91,7 @@ jobs:
           files: |
             dist/ocrun-*.tar.gz
             dist/SHA256SUMS.txt
+          generate_release_notes: true
+          append_body: true
+          body: |
+            **macOS Gatekeeper:** If macOS blocks the binary, run `xattr -d com.apple.quarantine ./ocrun`.
