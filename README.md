@@ -68,4 +68,4 @@ ocrun purge [--include-global]
 
 ## License and attribution
 
-This project is MIT-licensed. Portions of `crates/net-trust` and `crates/ocrun-egress` are adapted from the MIT-licensed [anomalyco/opencode-rune](https://github.com/anomalyco/opencode-rune) and [DiyonGamage/W%61zi-Code](https://github.com/DiyonGamage/W%61zi-Code) repositories. In those repository paths, `%61` represents the letter `a`. See [`LICENSE`](LICENSE) for the license text and notices.
+This project is MIT-licensed. Portions of `crates/net-trust` and `crates/ocrun-egress` are adapted from the MIT-licensed [anomalyco/opencode-rune](https://github.com/anomalyco/opencode-rune) and [DiyonGamage/Wazi-Code](https://github.com/DiyonGamage/Wazi-Code) repositories. See [`LICENSE`](LICENSE) for the license text and notices.

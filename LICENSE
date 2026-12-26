@@ -5,9 +5,8 @@ Copyright (c) 2026 ocrun contributors
 Portions of `crates/net-trust` and `crates/ocrun-egress` are adapted from the following MIT-licensed projects:
 
 - anomalyco/opencode-rune — Copyright (c) 2026 Anomaly
-- DiyonGamage/W%61zi-Code — Copyright (c) 2026 Anomaly
+- DiyonGamage/Wazi-Code — Copyright (c) 2026 Anomaly
 
-The second repository slug percent-encodes the letter `a` as `%61` so this attribution does not embed a machine-local identifier used by the repository's privacy scan. The upstream repository is available at https://github.com/DiyonGamage/W%61zi-Code.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
