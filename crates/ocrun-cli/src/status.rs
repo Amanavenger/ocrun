@@ -23,6 +23,9 @@ use std::time::{Duration, Instant};
 pub(crate) struct StatusDetails<'a> {
     pub(crate) live: Option<&'a Value>,
     pub(crate) trace: Option<&'a (String, String)>,
+    pub(crate) trace_colo: Option<&'a str>,
+    pub(crate) trace_v4: Option<&'a TraceInfo>,
+    pub(crate) trace_v6: Option<&'a TraceInfo>,
     pub(crate) warp_service: &'a str,
     pub(crate) warp_tunnel: &'a str,
     pub(crate) warp_proxy_owner: Option<&'a str>,
@@ -43,7 +46,15 @@ pub(crate) fn status_outputs(config: &Config, details: &StatusDetails<'_>) -> (V
         "routing": config.routing,
         "activeProxy": if config.backend == Backend::Proxy { ProxySpec::parse(&config.proxy_active).ok().map(|spec| spec.redacted()) } else { None },
         "gateway": details.live,
-        "trace": details.trace.map(|(ip, warp)| json!({"ip":ip,"warp":warp})),
+        "trace": details.trace.map(|(ip, warp)| {
+            let mut obj = json!({"ip":ip,"warp":warp});
+            if let Some(colo) = details.trace_colo {
+                obj["colo"] = json!(colo);
+            }
+            obj
+        }),
+        "traceV4": details.trace_v4.map(|t| json!({"ip":t.ip,"warp":t.warp,"colo":t.colo})),
+        "traceV6": details.trace_v6.map(|t| json!({"ip":t.ip,"warp":t.warp,"colo":t.colo})),
         "torPortOwner": details.tor_owner,
         "ledger": {"buckets":details.ledger_buckets,"candidates":details.ledger_candidates},
         "autoRotate": {
@@ -101,9 +112,29 @@ pub(crate) fn status_outputs(config: &Config, details: &StatusDetails<'_>) -> (V
         text.push_str("gateway: inactive\n");
     }
     if let Some((ip, warp)) = details.trace {
-        text.push_str(&format!("Cloudflare trace: {ip} warp={warp}\n"));
+        if let Some(colo) = details.trace_colo {
+            text.push_str(&format!("Cloudflare trace: {ip} warp={warp} colo={colo}\n"));
+        } else {
+            text.push_str(&format!("Cloudflare trace: {ip} warp={warp}\n"));
+        }
     } else {
         text.push_str("Cloudflare trace: unavailable\n");
+    }
+    if let Some(v4) = details.trace_v4 {
+        let colo = v4
+            .colo
+            .as_deref()
+            .map(|c| format!(" colo={c}"))
+            .unwrap_or_default();
+        text.push_str(&format!("IPv4 trace: {} warp={}{colo}\n", v4.ip, v4.warp));
+    }
+    if let Some(v6) = details.trace_v6 {
+        let colo = v6
+            .colo
+            .as_deref()
+            .map(|c| format!(" colo={c}"))
+            .unwrap_or_default();
+        text.push_str(&format!("IPv6 trace: {} warp={}{colo}\n", v6.ip, v6.warp));
     }
     match config.backend {
         Backend::Warp => {
@@ -185,13 +216,20 @@ pub(crate) fn live_gateway_proxy(live: Option<&Value>) -> Option<String> {
         .map(|port| format!("http://127.0.0.1:{port}"))
 }
 pub(crate) fn status(base: &Path, config: &Config, as_json: bool) -> Result<(), String> {
-    let live = ctl_request(&base.join("ctl.sock"), json!({"method":"status"})).ok();
-    let live_proxy = live_gateway_proxy(live.as_ref());
-    let trace = if let Some(proxy) = live_proxy {
-        trace_gateway_using_proxy(Some(proxy), Duration::from_secs(15)).ok()
-    } else {
-        trace_report(config).ok()
+    let (live, ctl_err_kind) = match ctl_request_classified(
+        &base.join("ctl.sock"),
+        json!({"method":"status"}),
+        CTL_TIMEOUT,
+    ) {
+        Ok(value) => (Some(value), None),
+        Err((kind, _)) => (None, Some(kind)),
     };
+    let live_proxy = live_gateway_proxy(live.as_ref());
+    let (trace_info, trace_v4, trace_v6) = trace_status_info(config, live_proxy);
+    let trace = trace_info
+        .as_ref()
+        .map(|info| (info.ip.clone(), info.warp.clone()));
+    let trace_colo = trace_info.as_ref().and_then(|info| info.colo.as_deref());
     let owner = (config.backend == Backend::Tor)
         .then(|| port_owner(config.tor_socks_port))
         .flatten();
@@ -230,7 +268,9 @@ pub(crate) fn status(base: &Path, config: &Config, as_json: bool) -> Result<(), 
         .and_then(|resp| resp.get("autoRotate"))
         .and_then(|val| serde_json::from_value::<AutoLimitSnapshot>(val.clone()).ok())
         .unwrap_or_else(|| {
-            let mut persisted = load_auto_limit_state(base);
+            let raw = load_auto_limit_state_raw(base);
+            let owner_alive = raw.owner_pid.is_none_or(is_process_alive);
+            let mut persisted = normalize_auto_limit_snapshot(raw, ctl_err_kind, owner_alive);
             persisted.enabled = config.auto_rotate;
             persisted
         });
@@ -248,6 +288,9 @@ pub(crate) fn status(base: &Path, config: &Config, as_json: bool) -> Result<(), 
     let details = StatusDetails {
         live: live.as_ref(),
         trace: trace.as_ref(),
+        trace_colo,
+        trace_v4: trace_v4.as_ref(),
+        trace_v6: trace_v6.as_ref(),
         warp_service: &warp,
         warp_tunnel,
         warp_proxy_owner: warp_proxy_owner.as_deref(),

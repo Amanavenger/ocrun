@@ -30,6 +30,7 @@ pub(crate) fn auto_limit_state_path(base: &Path) -> PathBuf {
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct AutoLimitSnapshot {
     pub(crate) enabled: bool,
+    pub(crate) owner_pid: Option<u32>,
     pub(crate) last_trigger_ms: Option<i64>,
     pub(crate) last_result: Option<String>,
     pub(crate) last_error: Option<String>,
@@ -37,15 +38,49 @@ pub(crate) struct AutoLimitSnapshot {
     pub(crate) consecutive_failures: u32,
 }
 
-pub(crate) fn load_auto_limit_state(base: &Path) -> AutoLimitSnapshot {
+#[cfg(unix)]
+pub(crate) fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    // Signal 0 checks existence/permission without delivering a signal.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn is_process_alive(_pid: u32) -> bool {
+    true
+}
+
+pub(crate) fn load_auto_limit_state_raw(base: &Path) -> AutoLimitSnapshot {
     let Ok(bytes) = fs::read(auto_limit_state_path(base)) else {
         return AutoLimitSnapshot::default();
     };
-    let mut snapshot: AutoLimitSnapshot = serde_json::from_slice(&bytes).unwrap_or_default();
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+pub(crate) fn normalize_auto_limit_snapshot(
+    mut snapshot: AutoLimitSnapshot,
+    ctl_error: Option<CtlErrorKind>,
+    owner_alive: bool,
+) -> AutoLimitSnapshot {
     if snapshot.last_result.as_deref() == Some("rotating") {
-        snapshot.last_result = Some("interrupted".into());
+        let daemon_gone = matches!(ctl_error, Some(CtlErrorKind::Unavailable));
+        let busy = matches!(ctl_error, Some(CtlErrorKind::Busy));
+        if daemon_gone || !owner_alive || !busy {
+            snapshot.last_result = Some("interrupted".into());
+        }
     }
     snapshot
+}
+
+pub(crate) fn load_auto_limit_state(base: &Path) -> AutoLimitSnapshot {
+    let raw = load_auto_limit_state_raw(base);
+    normalize_auto_limit_snapshot(raw, Some(CtlErrorKind::Unavailable), false)
 }
 
 fn save_auto_limit_state(base: &Path, state: &AutoLimitSnapshot) {
@@ -318,8 +353,10 @@ fn run_watcher(
             continue;
         }
         let trigger_ms = now_ms();
+        let owner_pid = std::process::id();
         update_runtime(&base, &runtime, |state| {
             state.enabled = true;
+            state.owner_pid = Some(owner_pid);
             state.last_trigger_ms = Some(trigger_ms);
             state.last_result = Some("rotating".into());
             state.last_error = None;
@@ -333,6 +370,7 @@ fn run_watcher(
         );
         if stop.is_stopped() {
             update_runtime(&base, &runtime, |state| {
+                state.owner_pid = None;
                 state.last_result = Some("interrupted".into());
             });
             break;
@@ -350,6 +388,7 @@ fn run_watcher(
                     finished_ms.saturating_add(wait.as_millis().min(i64::MAX as u128) as i64);
                 update_runtime(&base, &runtime, |state| {
                     state.enabled = true;
+                    state.owner_pid = None;
                     state.last_result = Some(label.into());
                     state.last_error = None;
                     state.cooldown_until_ms = Some(cd_until);
@@ -408,6 +447,7 @@ fn record_watcher_failure(
     let cd_until = finished_ms.saturating_add(wait.as_millis().min(i64::MAX as u128) as i64);
     update_runtime(base, runtime, |state| {
         state.enabled = true;
+        state.owner_pid = None;
         state.last_result = Some("failed".into());
         state.last_error = Some(error.clone());
         state.cooldown_until_ms = Some(cd_until);

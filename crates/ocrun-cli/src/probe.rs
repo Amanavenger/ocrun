@@ -195,6 +195,57 @@ pub(crate) fn run_probe_with_upstream(
     };
     run_probe_with_proxy(base, config, local_proxy(gateway.as_ref()))
 }
+pub(crate) struct ProbeReport {
+    pub(crate) usage: Usage,
+    pub(crate) fallback_model: String,
+    pub(crate) trace_v4: Option<TraceInfo>,
+    pub(crate) trace_v6: Option<TraceInfo>,
+}
+
+pub(crate) fn run_probe_report(base: &Path, config: &Config) -> Result<ProbeReport, String> {
+    let _usque = if config.routing && config.backend == Backend::Usque {
+        let path = usque_config_path(config);
+        Some(start_usque(&path, free_loopback_port()?)?)
+    } else {
+        None
+    };
+    let gateway = if config.routing {
+        match _usque.as_ref() {
+            Some(process) => new_gateway_with_upstream(config, Some(usque_upstream(process.port)))?,
+            None => new_gateway(config)?,
+        }
+    } else {
+        None
+    };
+    let proxy = local_proxy(gateway.as_ref());
+    let (usage, fallback_model) = run_probe_with_proxy(base, config, proxy.clone())?;
+    let (trace_v4, trace_v6) = trace_families_using_proxy(proxy.clone(), FAMILY_TRACE_BUDGET);
+    record_usage_with_proxy(base, proxy, usage)?;
+    Ok(ProbeReport {
+        usage,
+        fallback_model,
+        trace_v4,
+        trace_v6,
+    })
+}
+
+pub(crate) fn run_probe_report_via_live_gateway(
+    base: &Path,
+    config: &Config,
+    gateway: &Arc<Gateway>,
+) -> Result<ProbeReport, String> {
+    let proxy = local_proxy(Some(gateway));
+    let (usage, fallback_model) = run_probe_with_proxy_mode(base, config, proxy.clone(), true)?;
+    let (trace_v4, trace_v6) = trace_families_using_proxy(proxy.clone(), FAMILY_TRACE_BUDGET);
+    record_usage_with_proxy(base, proxy, usage)?;
+    Ok(ProbeReport {
+        usage,
+        fallback_model,
+        trace_v4,
+        trace_v6,
+    })
+}
+
 pub(crate) fn run_probe_via_live_gateway(
     base: &Path,
     config: &Config,
@@ -396,11 +447,15 @@ pub(crate) fn run_timed_output(
         text,
     })
 }
-pub(crate) fn record_usage(base: &Path, config: &Config, usage: Usage) -> Result<(), String> {
-    let Ok(ip) = trace_ip(config) else {
+pub(crate) fn record_usage_with_proxy(
+    base: &Path,
+    proxy: Option<String>,
+    usage: Usage,
+) -> Result<(), String> {
+    let Ok(info) = trace_url_using_proxy(TRACE_URL, proxy, Duration::from_secs(15), 3) else {
         return Ok(());
     };
-    let Some(bucket) = bucket_key(&ip) else {
+    let Some(bucket) = bucket_key(&info.ip) else {
         return Ok(());
     };
     let path = base.join("egress-ledger.json");

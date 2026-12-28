@@ -48,6 +48,9 @@ pub(crate) fn print_rotation_result(backend: Backend, rotated: bool, generation:
                 println!("rotated and verified through usque (generation {generation})");
             } else {
                 println!("rotated and verified through usque");
+                println!(
+                    "note: usque-config.json was refreshed; the temporary verified tunnel closed on exit, and the next ocrun launch will open a new connection that may land on a different IP"
+                );
             }
         } else {
             println!("current route is already verified through usque");
@@ -98,13 +101,22 @@ fn execute(cli: Cli) -> Result<(), String> {
                 println!("probe model saved: {}", config.probe_model);
                 return Ok(());
             }
-            let (usage, fallback_model) =
-                probe_with_model_report(&base, &config, model.as_deref())?;
-            if let Some(fallback_model) = fallback_model {
-                println!("probe model fallback: {fallback_model}");
+            let report = probe_with_model_report(&base, &config, model.as_deref())?;
+            if !report.fallback_model.is_empty() {
+                println!("probe model fallback: {}", report.fallback_model);
             }
-            println!("{}", usage.label());
-            std::process::exit(usage.exit_code());
+            for (label, info) in [("IPv4", report.trace_v4), ("IPv6", report.trace_v6)] {
+                if let Some(info) = info {
+                    let colo = info
+                        .colo
+                        .as_deref()
+                        .map(|c| format!(" colo={c}"))
+                        .unwrap_or_default();
+                    println!("{label} trace: {} warp={}{colo}", info.ip, info.warp);
+                }
+            }
+            println!("{}", report.usage.label());
+            std::process::exit(report.usage.exit_code());
         }
         Commands::Models {
             provider,

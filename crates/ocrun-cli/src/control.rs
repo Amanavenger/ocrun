@@ -178,17 +178,18 @@ pub(crate) fn start_control_with_listener(
                             probe_config.probe_model = model.to_owned();
                         }
                         let probe = match gateway.as_ref() {
-                            Some(gateway) => run_probe_via_live_gateway(&base, &probe_config, gateway),
-                            None => run_probe(&base, &probe_config),
+                            Some(gateway) => {
+                                run_probe_report_via_live_gateway(&base, &probe_config, gateway)
+                            }
+                            None => run_probe_report(&base, &probe_config),
                         };
-                        match probe.and_then(|(usage, used_model)| {
-                            record_usage(&base, &probe_config, usage)
-                                .map(|()| (usage, used_model))
-                        }) {
-                            Ok((usage, used_model)) => json!({
+                        match probe {
+                            Ok(report) => json!({
                                 "ok": true,
-                                "verdict": usage.label(),
-                                "model": if used_model.is_empty() { None } else { Some(used_model) },
+                                "verdict": report.usage.label(),
+                                "model": if report.fallback_model.is_empty() { None } else { Some(report.fallback_model) },
+                                "traceV4": report.trace_v4,
+                                "traceV6": report.trace_v6,
                             }),
                             Err(error) => json!({"ok":false,"error":error}),
                         }
@@ -235,6 +236,72 @@ pub(crate) fn start_control(
     Err("control socket requires Unix domain sockets".into())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CtlErrorKind {
+    Busy,
+    Unavailable,
+    Other,
+}
+
+#[cfg(unix)]
+pub(crate) fn ctl_request_classified(
+    path: &Path,
+    request: Value,
+    timeout: Duration,
+) -> Result<Value, (CtlErrorKind, String)> {
+    use std::os::unix::net::UnixStream;
+    let mut stream = UnixStream::connect(path).map_err(|e| {
+        let kind = match e.kind() {
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => CtlErrorKind::Busy,
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => {
+                CtlErrorKind::Unavailable
+            }
+            _ => CtlErrorKind::Unavailable,
+        };
+        (kind, format!("control socket unavailable: {e}"))
+    })?;
+    stream.set_read_timeout(Some(timeout)).ok();
+    stream.set_write_timeout(Some(timeout)).ok();
+    writeln!(stream, "{request}").map_err(|e| {
+        let kind = match e.kind() {
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => CtlErrorKind::Busy,
+            std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset => {
+                CtlErrorKind::Unavailable
+            }
+            _ => CtlErrorKind::Other,
+        };
+        (kind, format!("could not send control request: {e}"))
+    })?;
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).map_err(|e| {
+        let kind = match e.kind() {
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => CtlErrorKind::Busy,
+            std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset => {
+                CtlErrorKind::Unavailable
+            }
+            _ => CtlErrorKind::Other,
+        };
+        (kind, format!("could not read control response: {e}"))
+    })?;
+    serde_json::from_str(&line).map_err(|e| {
+        (
+            CtlErrorKind::Other,
+            format!("invalid control response: {e}"),
+        )
+    })
+}
+#[cfg(not(unix))]
+pub(crate) fn ctl_request_classified(
+    _: &Path,
+    _: Value,
+    _: Duration,
+) -> Result<Value, (CtlErrorKind, String)> {
+    Err((
+        CtlErrorKind::Unavailable,
+        "control socket requires Unix domain sockets".into(),
+    ))
+}
+
 #[cfg(unix)]
 pub(crate) fn ctl_request(path: &Path, request: Value) -> Result<Value, String> {
     ctl_request_with_timeout(path, request, CTL_TIMEOUT)
@@ -245,17 +312,7 @@ pub(crate) fn ctl_request_with_timeout(
     request: Value,
     timeout: Duration,
 ) -> Result<Value, String> {
-    use std::os::unix::net::UnixStream;
-    let mut stream =
-        UnixStream::connect(path).map_err(|e| format!("control socket unavailable: {e}"))?;
-    stream.set_read_timeout(Some(timeout)).ok();
-    stream.set_write_timeout(Some(timeout)).ok();
-    writeln!(stream, "{request}").map_err(|e| format!("could not send control request: {e}"))?;
-    let mut line = String::new();
-    BufReader::new(stream)
-        .read_line(&mut line)
-        .map_err(|e| format!("could not read control response: {e}"))?;
-    serde_json::from_str(&line).map_err(|e| format!("invalid control response: {e}"))
+    ctl_request_classified(path, request, timeout).map_err(|(_, error)| error)
 }
 #[cfg(not(unix))]
 pub(crate) fn ctl_request(_: &Path, _: Value) -> Result<Value, String> {
@@ -270,7 +327,7 @@ pub(crate) fn probe_with_model_report(
     base: &Path,
     config: &Config,
     model: Option<&str>,
-) -> Result<(Usage, Option<String>), String> {
+) -> Result<ProbeReport, String> {
     let socket = base.join("ctl.sock");
     match ctl_request_with_timeout(
         &socket,
@@ -286,16 +343,27 @@ pub(crate) fn probe_with_model_report(
             }
             let usage = usage_from_label(response["verdict"].as_str().unwrap_or(""))
                 .ok_or_else(|| "live probe returned an unknown verdict".to_owned())?;
-            Ok((usage, response["model"].as_str().map(str::to_owned)))
+            let trace_v4 = response
+                .get("traceV4")
+                .and_then(|v| serde_json::from_value::<Option<TraceInfo>>(v.clone()).ok())
+                .flatten();
+            let trace_v6 = response
+                .get("traceV6")
+                .and_then(|v| serde_json::from_value::<Option<TraceInfo>>(v.clone()).ok())
+                .flatten();
+            Ok(ProbeReport {
+                usage,
+                fallback_model: response["model"].as_str().unwrap_or("").to_owned(),
+                trace_v4,
+                trace_v6,
+            })
         }
         Err(error) if error.starts_with("control socket unavailable:") => {
             let mut probe_config = config.clone();
             if let Some(model) = model {
                 probe_config.probe_model = model.to_owned();
             }
-            let (usage, used_model) = run_probe(base, &probe_config)?;
-            record_usage(base, &probe_config, usage)?;
-            Ok((usage, (!used_model.is_empty()).then_some(used_model)))
+            run_probe_report(base, &probe_config)
         }
         Err(error) => Err(error),
     }

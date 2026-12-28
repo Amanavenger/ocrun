@@ -406,6 +406,9 @@ fn handle_client(
         id: conn_id,
     };
 
+    let Some((head, rest)) = read_head(&mut client)? else {
+        return Ok(());
+    };
     if upstream.is_none() && !direct {
         let _ = write_error(
             &mut client,
@@ -413,11 +416,9 @@ fn handle_client(
             "Service Unavailable",
             "no egress route is active",
         );
+        let _ = client.shutdown(Shutdown::Write);
         return Ok(());
     }
-    let Some((head, rest)) = read_head(&mut client)? else {
-        return Ok(());
-    };
     let head_text = String::from_utf8_lossy(&head);
     let mut lines = head_text.split("\r\n");
     let request_line = lines.next().unwrap_or("");
@@ -2021,6 +2022,9 @@ mod tests {
         let mut refused = connect_client(&gateway);
         let head = open_tunnel(&mut refused, "new.test:443");
         assert!(head.starts_with("HTTP/1.1 503"), "{head}");
+        let mut body = String::new();
+        refused.read_to_string(&mut body).unwrap();
+        assert!(body.contains("no egress route is active"), "{body}");
     }
 
     #[test]

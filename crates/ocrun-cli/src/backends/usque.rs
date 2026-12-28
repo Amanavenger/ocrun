@@ -156,6 +156,143 @@ pub(crate) fn start_usque(config_path: &Path, port: u16) -> Result<ManagedUsque,
 pub(crate) fn usque_upstream(port: u16) -> ProxySpec {
     ProxySpec::parse(&format!("socks5h://127.0.0.1:{port}")).expect("loopback SOCKS URL is valid")
 }
+pub(crate) const USQUE_MAX_USAGE_PROBES: usize = 3;
+pub(crate) const USQUE_MAX_CANDIDATE_DRAWS: usize = 8;
+pub(crate) const USQUE_ROTATION_BUDGET: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct UsqueRotationStats {
+    pub(crate) draws: usize,
+    pub(crate) probes: usize,
+    pub(crate) quota_limited: usize,
+    pub(crate) ip_blocked: usize,
+    pub(crate) unverified: usize,
+    pub(crate) skipped_duplicate_or_cooling: usize,
+    pub(crate) trace_or_start_failures: usize,
+    pub(crate) last_colo: Option<String>,
+    pub(crate) last_error: Option<String>,
+}
+
+impl UsqueRotationStats {
+    pub(crate) fn can_continue(&self, elapsed: Duration) -> bool {
+        self.probes < USQUE_MAX_USAGE_PROBES
+            && self.draws < USQUE_MAX_CANDIDATE_DRAWS
+            && elapsed < USQUE_ROTATION_BUDGET
+    }
+
+    pub(crate) fn record_probe_usage(&mut self, usage: Usage) {
+        self.probes += 1;
+        match usage {
+            Usage::QuotaLimited => self.quota_limited += 1,
+            Usage::IpBlocked => self.ip_blocked += 1,
+            Usage::Unverified => self.unverified += 1,
+            Usage::Works | Usage::NonIpRefusal => {}
+        }
+    }
+
+    pub(crate) fn format_exhausted(&self, elapsed: Duration) -> String {
+        let mut parts = vec![format!(
+            "usque rotation exhausted ({} draws/{}, {} probes/{}, {:.0}s/{}s)",
+            self.draws,
+            USQUE_MAX_CANDIDATE_DRAWS,
+            self.probes,
+            USQUE_MAX_USAGE_PROBES,
+            elapsed.as_secs_f32(),
+            USQUE_ROTATION_BUDGET.as_secs(),
+        )];
+        let mut outcomes = Vec::new();
+        if self.quota_limited > 0 {
+            outcomes.push(format!("{} QuotaLimited", self.quota_limited));
+        }
+        if self.ip_blocked > 0 {
+            outcomes.push(format!("{} IpBlocked", self.ip_blocked));
+        }
+        if self.unverified > 0 {
+            outcomes.push(format!("{} Unverified", self.unverified));
+        }
+        if self.skipped_duplicate_or_cooling > 0 {
+            outcomes.push(format!(
+                "{} skipped duplicate/cooling",
+                self.skipped_duplicate_or_cooling
+            ));
+        }
+        if self.trace_or_start_failures > 0 {
+            outcomes.push(format!(
+                "{} start/trace failed",
+                self.trace_or_start_failures
+            ));
+        }
+        if !outcomes.is_empty() {
+            parts.push(outcomes.join(", "));
+        }
+        if let Some(colo) = self.last_colo.as_deref().filter(|c| !c.is_empty()) {
+            parts.push(format!("colo={colo}"));
+        }
+        if let Some(last) = self.last_error.as_deref().filter(|e| !e.is_empty()) {
+            parts.push(format!("last: {last}"));
+        }
+        parts.join("; ")
+    }
+}
+
+pub(crate) enum UsqueDrawOutcome {
+    Promoted,
+    ProbeFailed {
+        usage: Usage,
+        colo: Option<String>,
+        error: String,
+    },
+    Skipped {
+        colo: Option<String>,
+        reason: String,
+    },
+    TraceFailed(String),
+}
+
+pub(crate) fn run_usque_draw_loop<F>(
+    stats: &mut UsqueRotationStats,
+    started: Instant,
+    mut attempt_draw: F,
+) -> Result<bool, String>
+where
+    F: FnMut(usize, Duration) -> Result<UsqueDrawOutcome, String>,
+{
+    while stats.can_continue(started.elapsed()) {
+        let attempt = stats.draws;
+        let remaining = USQUE_ROTATION_BUDGET.saturating_sub(started.elapsed());
+        stats.draws += 1;
+        match attempt_draw(attempt, remaining)? {
+            UsqueDrawOutcome::Promoted => return Ok(true),
+            UsqueDrawOutcome::ProbeFailed { usage, colo, error } => {
+                stats.record_probe_usage(usage);
+                if colo.is_some() {
+                    stats.last_colo = colo;
+                }
+                stats.last_error = Some(error);
+            }
+            UsqueDrawOutcome::Skipped { colo, reason } => {
+                stats.skipped_duplicate_or_cooling += 1;
+                if colo.is_some() {
+                    stats.last_colo = colo;
+                }
+                stats.last_error = Some(reason);
+            }
+            UsqueDrawOutcome::TraceFailed(error) => {
+                stats.trace_or_start_failures += 1;
+                stats.last_error = Some(error);
+            }
+        }
+    }
+    Err(stats.format_exhausted(started.elapsed()))
+}
+
+fn format_exit_colo(colo: Option<&str>) -> String {
+    match colo.filter(|c| !c.is_empty()) {
+        Some(c) => format!(" (colo={c})"),
+        None => String::new(),
+    }
+}
+
 pub(crate) fn rotate_usque(
     base: &Path,
     config: &mut Config,
@@ -179,19 +316,23 @@ pub(crate) fn rotate_usque(
         return Ok(false);
     }
     let current_trace = match live {
-        Some(gateway) => trace_gateway(Some(gateway), Duration::from_secs(15)).ok(),
-        None => trace_report(config).ok(),
+        Some(gateway) => trace_gateway_info(Some(gateway), Duration::from_secs(15)).ok(),
+        None => trace_report_info(config).ok(),
     };
-    let mut previous_ip = current_trace.as_ref().map(|(ip, _)| ip.clone());
-    let old_bucket = current_trace.as_ref().and_then(|(ip, _)| bucket_key(ip));
+    let mut previous_ip = current_trace.as_ref().map(|info| info.ip.clone());
+    let old_bucket = current_trace.as_ref().and_then(|info| bucket_key(&info.ip));
     if force_rotation && old_bucket.is_none() {
         return Err("could not determine the current IP bucket; forced rotation requires a different IP bucket".into());
     }
     let mut visited = HashSet::new();
     let ledger_path = base.join("egress-ledger.json");
     let mut ledger = Ledger::load(&ledger_path);
-    if let Some((ip, _)) = current_trace
-        && let Some(bucket) = bucket_key(&ip)
+    let mut stats = UsqueRotationStats {
+        last_colo: current_trace.as_ref().and_then(|info| info.colo.clone()),
+        ..UsqueRotationStats::default()
+    };
+    if let Some(info) = current_trace
+        && let Some(bucket) = bucket_key(&info.ip)
     {
         visited.insert(bucket.clone());
         match current_usage {
@@ -209,19 +350,25 @@ pub(crate) fn rotate_usque(
     fs::create_dir_all(target_parent)
         .map_err(|e| format!("could not create usque config directory: {e}"))?;
     set_private_dir(target_parent);
-    let mut last_error =
-        "usque could not find a verified free-usage exit after three registrations".to_owned();
+    let rotation_started = Instant::now();
 
     if target_config.exists()
         && let (Some(gateway), Some(owner), Some(old_bucket)) =
             (live, managed, old_bucket.as_deref())
     {
+        stats.draws += 1;
         match start_usque(&target_config, free_loopback_port()?) {
             Ok(candidate) => {
                 let upstream = usque_upstream(candidate.port);
-                match verify_stable_exit_with_upstream(&upstream, STABLE_TRACE_BUDGET) {
+                let trace_budget = STABLE_TRACE_BUDGET
+                    .min(USQUE_ROTATION_BUDGET.saturating_sub(rotation_started.elapsed()));
+                match verify_stable_exit_with_upstream(&upstream, trace_budget) {
                     Ok(stable) if warp_active(&stable.warp) => {
-                        let (ip, warp, bucket) = (stable.ip, stable.warp, stable.bucket);
+                        let (ip, warp, bucket, colo) =
+                            (stable.ip, stable.warp, stable.bucket, stable.colo);
+                        if colo.is_some() {
+                            stats.last_colo = colo.clone();
+                        }
                         if bucket != old_bucket
                             && ledger.bucket_cooling_reason(&bucket, now_ms()).is_none()
                         {
@@ -258,25 +405,42 @@ pub(crate) fn rotate_usque(
                                 config.usque_port = new_port;
                                 return Ok(true);
                             }
-                            last_error = probe_error.unwrap_or_else(|| {
+                            stats.record_probe_usage(usage);
+                            stats.last_error = Some(probe_error.unwrap_or_else(|| {
                                 format!(
-                                    "reconnected usque exit {ip} failed rotation verification ({})",
+                                    "reconnected usque exit {ip}{} failed rotation verification ({})",
+                                    format_exit_colo(colo.as_deref()),
                                     usage.label()
                                 )
-                            });
+                            }));
                         } else if bucket == old_bucket {
-                            last_error = "usque reconnect returned the current IP bucket".into();
+                            stats.skipped_duplicate_or_cooling += 1;
+                            stats.last_error =
+                                Some("usque reconnect returned the current IP bucket".into());
                         } else {
-                            last_error = "usque reconnect returned a cooling IP bucket".into();
+                            stats.skipped_duplicate_or_cooling += 1;
+                            stats.last_error =
+                                Some("usque reconnect returned a cooling IP bucket".into());
                         }
                     }
                     Ok(stable) => {
-                        last_error = format!("Cloudflare trace reported warp={}", stable.warp);
+                        if stable.colo.is_some() {
+                            stats.last_colo = stable.colo;
+                        }
+                        stats.trace_or_start_failures += 1;
+                        stats.last_error =
+                            Some(format!("Cloudflare trace reported warp={}", stable.warp));
                     }
-                    Err(error) => last_error = error.to_string(),
+                    Err(error) => {
+                        stats.trace_or_start_failures += 1;
+                        stats.last_error = Some(error.to_string());
+                    }
                 }
             }
-            Err(error) => last_error = error,
+            Err(error) => {
+                stats.trace_or_start_failures += 1;
+                stats.last_error = Some(error);
+            }
         }
     }
 
@@ -288,7 +452,7 @@ pub(crate) fn rotate_usque(
         ));
     }
 
-    for attempt in 0..3 {
+    run_usque_draw_loop(&mut stats, rotation_started, |attempt, remaining| {
         let temp_config = target_parent.join(format!(
             ".usque-rotation-{}-{attempt}.json",
             std::process::id()
@@ -301,27 +465,28 @@ pub(crate) fn rotate_usque(
         }
         let candidate = match start_usque(&temp_config, free_loopback_port()?) {
             Ok(process) => process,
-            Err(err) => {
-                last_error = err;
-                continue;
-            }
+            Err(err) => return Ok(UsqueDrawOutcome::TraceFailed(err)),
         };
         let upstream = usque_upstream(candidate.port);
-        let stable = match verify_stable_exit_with_upstream(&upstream, STABLE_TRACE_BUDGET) {
-            Ok(stable) if warp_active(&stable.warp) => stable,
-            Ok(stable) => {
-                last_error = format!("Cloudflare trace reported warp={}", stable.warp);
-                continue;
-            }
-            Err(err) => {
-                last_error = err.to_string();
-                continue;
-            }
-        };
+        let stable =
+            match verify_stable_exit_with_upstream(&upstream, STABLE_TRACE_BUDGET.min(remaining)) {
+                Ok(stable) if warp_active(&stable.warp) => stable,
+                Ok(stable) => {
+                    return Ok(UsqueDrawOutcome::TraceFailed(format!(
+                        "Cloudflare trace reported warp={}{}",
+                        stable.warp,
+                        format_exit_colo(stable.colo.as_deref())
+                    )));
+                }
+                Err(err) => return Ok(UsqueDrawOutcome::TraceFailed(err.to_string())),
+            };
         let ip = stable.ip;
+        let colo = stable.colo;
         if previous_ip.as_deref() == Some(ip.as_str()) {
-            last_error = "usque registration returned the previous exit IP".into();
-            continue;
+            return Ok(UsqueDrawOutcome::Skipped {
+                colo,
+                reason: "usque registration returned the previous exit IP".into(),
+            });
         }
         previous_ip = Some(ip.clone());
         let bucket = stable.bucket;
@@ -329,9 +494,13 @@ pub(crate) fn rotate_usque(
             || !visited.insert(bucket.clone())
             || ledger.bucket_cooling_reason(&bucket, now_ms()).is_some()
         {
-            last_error =
-                "usque registration returned a previously seen or cooling IP bucket".into();
-            continue;
+            return Ok(UsqueDrawOutcome::Skipped {
+                colo: colo.clone(),
+                reason: format!(
+                    "usque registration returned a previously seen or cooling IP bucket {bucket}{}",
+                    format_exit_colo(colo.as_deref())
+                ),
+            });
         }
         let mut trial = config.clone();
         trial.usque_port = candidate.port;
@@ -350,7 +519,7 @@ pub(crate) fn rotate_usque(
                 )? {
                     config.usque_port = new_port;
                 }
-                return Ok(true);
+                return Ok(UsqueDrawOutcome::Promoted);
             }
             Usage::QuotaLimited => ledger.mark_quota(&bucket, now_ms()),
             Usage::IpBlocked => ledger.mark_ip_blocked(&bucket, now_ms()),
@@ -363,12 +532,16 @@ pub(crate) fn rotate_usque(
             }
         }
         ledger.save(&ledger_path)?;
-        last_error = format!(
-            "new usque exit {ip} failed usage verification ({})",
-            usage.label()
-        );
-    }
-    Err(last_error)
+        Ok(UsqueDrawOutcome::ProbeFailed {
+            usage,
+            colo: colo.clone(),
+            error: format!(
+                "new usque exit {ip}{} failed usage verification ({})",
+                format_exit_colo(colo.as_deref()),
+                usage.label()
+            ),
+        })
+    })
 }
 
 pub(crate) struct TempFileCleanup(PathBuf);

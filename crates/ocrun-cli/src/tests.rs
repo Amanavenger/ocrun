@@ -483,7 +483,7 @@ fn ctl_rotate_and_probe_are_forwarded_to_the_live_session() {
     assert_eq!(
         probe_with_model_report(&base, &config, Some("one-off-model"))
             .unwrap()
-            .0,
+            .usage,
         Usage::Works
     );
     server.join().unwrap();
@@ -825,6 +825,9 @@ fn status_outputs_redact_credentials() {
     let details = StatusDetails {
         live: None,
         trace: None,
+        trace_colo: None,
+        trace_v4: None,
+        trace_v6: None,
         warp_service: "unavailable",
         warp_tunnel: "off",
         warp_proxy_owner: None,
@@ -861,9 +864,23 @@ fn usque_status_shows_binary_config_warp_and_cooldown_without_warp_cli_fields() 
         enabled: true,
         ..AutoLimitSnapshot::default()
     };
+    let trace_pair = ("2a09:bac5:40e6:a82::1".to_owned(), "on".to_owned());
+    let trace_v4 = TraceInfo {
+        ip: "104.28.247.83".into(),
+        warp: "on".into(),
+        colo: Some("DEL".into()),
+    };
+    let trace_v6 = TraceInfo {
+        ip: "2a09:bac5:40e6:a82::1".into(),
+        warp: "on".into(),
+        colo: Some("DEL".into()),
+    };
     let details = StatusDetails {
         live: None,
-        trace: None,
+        trace: Some(&trace_pair),
+        trace_colo: Some("DEL"),
+        trace_v4: Some(&trace_v4),
+        trace_v6: Some(&trace_v6),
         warp_service: "should not appear",
         warp_tunnel: "on",
         warp_proxy_owner: Some("warp-cli"),
@@ -878,6 +895,12 @@ fn usque_status_shows_binary_config_warp_and_cooldown_without_warp_cli_fields() 
         auto_rotate: &auto_rotate,
     };
     let (data, text) = status_outputs(&config, &details);
+    assert!(text.contains("Cloudflare trace: 2a09:bac5:40e6:a82::1 warp=on colo=DEL"));
+    assert!(text.contains("IPv4 trace: 104.28.247.83 warp=on colo=DEL"));
+    assert!(text.contains("IPv6 trace: 2a09:bac5:40e6:a82::1 warp=on colo=DEL"));
+    assert_eq!(data["trace"]["colo"], "DEL");
+    assert_eq!(data["traceV4"]["ip"], "104.28.247.83");
+    assert_eq!(data["traceV6"]["ip"], "2a09:bac5:40e6:a82::1");
     assert!(text.contains("auto-rotate: on (4/30 in last hour)"));
     assert_eq!(data["autoRotate"]["enabled"], true);
     assert_eq!(data["autoRotate"]["rotationsLastHour"], 4);
@@ -966,6 +989,7 @@ fn double_trace_succeeds_for_matching_ipv4_and_ipv6_buckets() {
             ip: "203.0.113.9".into(),
             warp: "off".into(),
             bucket: "203.0.113.9".into(),
+            colo: None,
         }
     );
 
@@ -1668,4 +1692,181 @@ fn auto_limit_normalizes_and_records_interrupted_rotating_state() {
     assert_eq!(persisted["lastResult"], "interrupted");
 
     let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+fn status_distinguishes_busy_ctl_socket_from_refused_and_dead_owner_pid() {
+    use std::os::unix::net::UnixListener;
+
+    // Older auto-rotate.json without ownerPid deserializes cleanly.
+    let legacy: AutoLimitSnapshot =
+        serde_json::from_str(r#"{"enabled":true,"lastResult":"rotating"}"#).unwrap();
+    assert_eq!(legacy.owner_pid, None);
+    assert_eq!(legacy.last_result.as_deref(), Some("rotating"));
+
+    // Busy socket + live owner keeps "rotating".
+    let rotating = AutoLimitSnapshot {
+        enabled: true,
+        owner_pid: Some(std::process::id()),
+        last_result: Some("rotating".into()),
+        ..AutoLimitSnapshot::default()
+    };
+    assert_eq!(
+        normalize_auto_limit_snapshot(rotating.clone(), Some(CtlErrorKind::Busy), true)
+            .last_result
+            .as_deref(),
+        Some("rotating")
+    );
+    // Refused / missing socket marks "interrupted" even if owner PID is alive.
+    assert_eq!(
+        normalize_auto_limit_snapshot(rotating.clone(), Some(CtlErrorKind::Unavailable), true)
+            .last_result
+            .as_deref(),
+        Some("interrupted")
+    );
+    // Dead owner PID (ESRCH) marks "interrupted" even if the socket appears busy.
+    assert_eq!(
+        normalize_auto_limit_snapshot(rotating, Some(CtlErrorKind::Busy), false)
+            .last_result
+            .as_deref(),
+        Some("interrupted")
+    );
+
+    // Spawn a child that exits immediately and confirm is_process_alive returns false.
+    let mut exited = Command::new("true").spawn().unwrap();
+    let dead_pid = exited.id();
+    let _ = exited.wait();
+    assert!(is_process_alive(std::process::id()));
+    assert!(!is_process_alive(dead_pid));
+
+    // Real Unix socket checks: missing socket => Unavailable, unresponsive listener => Busy.
+    let base = PathBuf::from("/tmp").join(format!("ocbusy-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let missing = base.join("missing.sock");
+    let err = ctl_request_classified(
+        &missing,
+        json!({"method":"status"}),
+        Duration::from_millis(80),
+    )
+    .unwrap_err();
+    assert_eq!(err.0, CtlErrorKind::Unavailable);
+
+    let busy_sock = base.join("busy.sock");
+    let listener = UnixListener::bind(&busy_sock).unwrap();
+    let release = Arc::new(AtomicBool::new(false));
+    let release_srv = Arc::clone(&release);
+    let server = thread::spawn(move || {
+        let _conn = listener.accept().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !release_srv.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+    });
+    let err = ctl_request_classified(
+        &busy_sock,
+        json!({"method":"status"}),
+        Duration::from_millis(80),
+    )
+    .unwrap_err();
+    assert_eq!(err.0, CtlErrorKind::Busy);
+    release.store(true, Ordering::Release);
+    server.join().unwrap();
+
+    // Closed listener with stale socket file => Unavailable (ConnectionRefused).
+    let err = ctl_request_classified(
+        &busy_sock,
+        json!({"method":"status"}),
+        Duration::from_millis(80),
+    )
+    .unwrap_err();
+    assert_eq!(err.0, CtlErrorKind::Unavailable);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn usque_draw_loop_decouples_skips_from_probes_and_enforces_hard_caps() {
+    // 5 skipped duplicate/cooling draws still allow all 3 actual usage probes (hits 8/8 draws and 3/3 probes).
+    let mut stats = UsqueRotationStats::default();
+    let err = run_usque_draw_loop(&mut stats, Instant::now(), |attempt, _| {
+        if attempt < 5 {
+            Ok(UsqueDrawOutcome::Skipped {
+                colo: Some("DEL".into()),
+                reason: "cooling bucket".into(),
+            })
+        } else {
+            Ok(UsqueDrawOutcome::ProbeFailed {
+                usage: Usage::QuotaLimited,
+                colo: Some("DEL".into()),
+                error: "QuotaLimited".into(),
+            })
+        }
+    })
+    .unwrap_err();
+    assert_eq!(stats.draws, USQUE_MAX_CANDIDATE_DRAWS);
+    assert_eq!(stats.probes, USQUE_MAX_USAGE_PROBES);
+    assert_eq!(stats.skipped_duplicate_or_cooling, 5);
+    assert_eq!(stats.quota_limited, 3);
+    assert!(err.contains("8 draws/8"), "{err}");
+    assert!(err.contains("3 probes/3"), "{err}");
+    assert!(err.contains("3 QuotaLimited"), "{err}");
+    assert!(err.contains("5 skipped duplicate/cooling"), "{err}");
+    assert!(err.contains("colo=DEL"), "{err}");
+
+    // Pure duplicate/cooling stream stops at the 8-draw cap with 0 probes.
+    let mut stats = UsqueRotationStats::default();
+    let err = run_usque_draw_loop(&mut stats, Instant::now(), |_, _| {
+        Ok(UsqueDrawOutcome::Skipped {
+            colo: Some("DEL".into()),
+            reason: "duplicate".into(),
+        })
+    })
+    .unwrap_err();
+    assert_eq!(stats.draws, USQUE_MAX_CANDIDATE_DRAWS);
+    assert_eq!(stats.probes, 0);
+    assert_eq!(
+        stats.skipped_duplicate_or_cooling,
+        USQUE_MAX_CANDIDATE_DRAWS
+    );
+    assert!(err.contains("8 draws/8"), "{err}");
+    assert!(err.contains("0 probes/3"), "{err}");
+    assert!(err.contains("8 skipped duplicate/cooling"), "{err}");
+
+    // 3 consecutive QuotaLimited probes stop at probe cap even with draws remaining.
+    let mut stats = UsqueRotationStats::default();
+    let err = run_usque_draw_loop(&mut stats, Instant::now(), |_, _| {
+        Ok(UsqueDrawOutcome::ProbeFailed {
+            usage: Usage::QuotaLimited,
+            colo: Some("DEL".into()),
+            error: "QuotaLimited".into(),
+        })
+    })
+    .unwrap_err();
+    assert_eq!(stats.draws, 3);
+    assert_eq!(stats.probes, 3);
+    assert!(err.contains("3 draws/8"), "{err}");
+    assert!(err.contains("3 probes/3"), "{err}");
+
+    // Hard 60-second wall-clock cap prevents further draws.
+    assert!(!stats.can_continue(Duration::from_secs(0))); // probes already at cap
+    let fresh = UsqueRotationStats::default();
+    assert!(fresh.can_continue(Duration::from_secs(59)));
+    assert!(!fresh.can_continue(USQUE_ROTATION_BUDGET));
+}
+
+#[test]
+fn parse_trace_info_extracts_colo_and_stable_exit_preserves_it() {
+    let body = "fl=1f\nh=www.cloudflare.com\nip=2a09:bac5:40e6:a82::1\ncolo=DEL\nwarp=on\n";
+    let info = parse_trace_info(body).unwrap();
+    assert_eq!(info.ip, "2a09:bac5:40e6:a82::1");
+    assert_eq!(info.warp, "on");
+    assert_eq!(info.colo.as_deref(), Some("DEL"));
+
+    let mut calls = vec![info.clone(), info].into_iter();
+    let stable =
+        verify_stable_exit_info_with(Duration::from_secs(5), |_| Ok(calls.next().unwrap()))
+            .unwrap();
+    assert_eq!(stable.colo.as_deref(), Some("DEL"));
+    assert_eq!(stable.bucket, "2a09:bac5:40e6:a82::/64");
 }
