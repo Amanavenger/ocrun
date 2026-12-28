@@ -139,6 +139,123 @@ pub(crate) fn trace_report_with_budget(
         deadline.saturating_duration_since(Instant::now()),
     )
 }
+pub(crate) const STABLE_TRACE_BUDGET: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StableExit {
+    pub(crate) ip: String,
+    pub(crate) warp: String,
+    pub(crate) bucket: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StableExitError {
+    TraceFailed(String),
+    InvalidIp(String),
+    UnstableBucket { first: String, second: String },
+}
+
+impl std::fmt::Display for StableExitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TraceFailed(error) => f.write_str(error),
+            Self::InvalidIp(_) => f.write_str("Cloudflare trace returned an invalid IP"),
+            Self::UnstableBucket { first, second } => write!(
+                f,
+                "exit IP bucket changed between consecutive traces ({first} != {second})"
+            ),
+        }
+    }
+}
+
+pub(crate) fn verify_stable_exit_with<F>(
+    budget: Duration,
+    mut trace: F,
+) -> Result<StableExit, StableExitError>
+where
+    F: FnMut(Duration) -> Result<(String, String), String>,
+{
+    let deadline = Instant::now() + budget;
+    let first_remaining = deadline.saturating_duration_since(Instant::now());
+    if first_remaining.is_zero() {
+        return Err(StableExitError::TraceFailed(
+            "Cloudflare trace budget exhausted".into(),
+        ));
+    }
+    let (first_ip, first_warp) = trace(first_remaining).map_err(StableExitError::TraceFailed)?;
+    let first_bucket =
+        bucket_key(&first_ip).ok_or_else(|| StableExitError::InvalidIp(first_ip.clone()))?;
+
+    let second_remaining = deadline.saturating_duration_since(Instant::now());
+    if second_remaining.is_zero() {
+        return Err(StableExitError::TraceFailed(
+            "Cloudflare trace budget exhausted before stability check".into(),
+        ));
+    }
+    let (second_ip, second_warp) =
+        trace(second_remaining).map_err(StableExitError::TraceFailed)?;
+    let second_bucket =
+        bucket_key(&second_ip).ok_or_else(|| StableExitError::InvalidIp(second_ip.clone()))?;
+
+    if first_bucket != second_bucket {
+        return Err(StableExitError::UnstableBucket {
+            first: first_bucket,
+            second: second_bucket,
+        });
+    }
+    let warp = if warp_active(&first_warp) {
+        second_warp
+    } else {
+        first_warp
+    };
+    Ok(StableExit {
+        ip: second_ip,
+        warp,
+        bucket: second_bucket,
+    })
+}
+
+pub(crate) fn verify_stable_exit_with_upstream(
+    upstream: &ProxySpec,
+    budget: Duration,
+) -> Result<StableExit, StableExitError> {
+    let deadline = Instant::now() + budget;
+    let gateway = Arc::new(Gateway::start().map_err(StableExitError::TraceFailed)?);
+    gateway.set_upstream(upstream.clone());
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    verify_stable_exit_with(remaining, |step_budget| {
+        trace_gateway(Some(&gateway), step_budget)
+    })
+}
+
+pub(crate) fn verify_stable_exit(
+    config: &Config,
+    budget: Duration,
+) -> Result<StableExit, StableExitError> {
+    let deadline = Instant::now() + budget;
+    let _usque = if config.routing && config.backend == Backend::Usque {
+        let port = free_loopback_port().map_err(StableExitError::TraceFailed)?;
+        let process =
+            start_usque(&usque_config_path(config), port).map_err(StableExitError::TraceFailed)?;
+        Some(process)
+    } else {
+        None
+    };
+    let gateway = if config.routing {
+        let result = match _usque.as_ref() {
+            Some(process) => new_gateway_with_upstream(config, Some(usque_upstream(process.port))),
+            None => new_gateway(config),
+        };
+        result.map_err(StableExitError::TraceFailed)?
+    } else {
+        None
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    verify_stable_exit_with(remaining, |step_budget| {
+        trace_gateway(gateway.as_ref(), step_budget)
+    })
+}
+
 pub(crate) fn trace_report(config: &Config) -> Result<(String, String), String> {
     trace_report_with_budget(config, Duration::from_secs(15))
 }

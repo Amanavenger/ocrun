@@ -77,9 +77,13 @@ pub(crate) fn rotate_tor(
                 thread::sleep(pause);
             }
         }
-        let Some((ip, bucket)) = changed_exit else {
+        if changed_exit.is_none() {
+            continue;
+        }
+        let Ok(stable) = verify_stable_exit(config, STABLE_TRACE_BUDGET) else {
             continue;
         };
+        let (ip, bucket) = (stable.ip, stable.bucket);
         previous_ip = Some(ip);
         if !visited.insert(bucket.clone()) {
             continue;

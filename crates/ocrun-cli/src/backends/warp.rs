@@ -89,18 +89,25 @@ pub(crate) fn rotate_warp(
             last_error = err;
             continue;
         }
-        let (ip, warp) =
-            match wait_warp_verified(config, previous_ip.as_deref(), Duration::from_secs(30)) {
-                Ok(trace) => trace,
-                Err(err) => {
-                    last_error = err;
-                    continue;
-                }
-            };
-        previous_ip = Some(ip.clone());
-        let Some(bucket) = bucket_key(&ip) else {
+        if let Err(err) =
+            wait_warp_verified(config, previous_ip.as_deref(), Duration::from_secs(30))
+        {
+            last_error = err;
             continue;
+        }
+        let stable = match verify_stable_exit(config, STABLE_TRACE_BUDGET) {
+            Ok(stable) if warp_active(&stable.warp) => stable,
+            Ok(stable) => {
+                last_error = format!("Cloudflare trace reported warp={}", stable.warp);
+                continue;
+            }
+            Err(err) => {
+                last_error = err.to_string();
+                continue;
+            }
         };
+        let (ip, warp, bucket) = (stable.ip, stable.warp, stable.bucket);
+        previous_ip = Some(ip.clone());
         if !visited.insert(bucket.clone())
             || ledger.bucket_cooling_reason(&bucket, now_ms()).is_some()
         {

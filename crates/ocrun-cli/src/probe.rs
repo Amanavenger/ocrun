@@ -104,6 +104,44 @@ pub(crate) fn classify(status_ok: bool, text: &str) -> Usage {
         return Usage::NonIpRefusal;
     }
     if [
+        "content_filter",
+        "content filter",
+        "content-filter",
+        "content_policy",
+        "content policy",
+        "content-policy",
+        "content management policy",
+        "content moderation",
+        "content_moderation",
+        "safety filter",
+        "safety_filter",
+        "safety-filter",
+        "safety policy",
+        "safety_policy",
+        "safety system",
+        "safety settings",
+        "safety refusal",
+        "blocked by safety",
+        "moderation_blocked",
+        "moderation block",
+        "moderation policy",
+        "violates our content",
+        "violates our safety",
+        "violates our usage policy",
+        "harmful content",
+        "prohibited content",
+        "unsafe content",
+        "inappropriate content",
+        "prompt was flagged",
+        "flagged as unsafe",
+        "responsible ai",
+    ]
+    .iter()
+    .any(|m| lower.contains(m))
+    {
+        return Usage::NonIpRefusal;
+    }
+    if [
         "ipblocked",
         "ip_blocked",
         "ip blocked",

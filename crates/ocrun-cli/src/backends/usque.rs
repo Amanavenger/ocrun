@@ -219,69 +219,64 @@ pub(crate) fn rotate_usque(
         match start_usque(&target_config, free_loopback_port()?) {
             Ok(candidate) => {
                 let upstream = usque_upstream(candidate.port);
-                match trace_with_upstream(&upstream, Duration::from_secs(12)) {
-                    Ok((ip, warp)) if warp_active(&warp) => {
-                        if let Some(bucket) = bucket_key(&ip) {
-                            if bucket != old_bucket
-                                && ledger.bucket_cooling_reason(&bucket, now_ms()).is_none()
-                            {
-                                let mut trial = config.clone();
-                                trial.usque_port = candidate.port;
-                                let mut probe_error = None;
-                                let usage = match run_probe_with_upstream(
-                                    base,
-                                    &trial,
-                                    Some(upstream.clone()),
-                                ) {
-                                    Ok((usage, _)) => usage,
-                                    Err(error) => {
-                                        probe_error = Some(error);
-                                        Usage::Unverified
-                                    }
-                                };
-                                if usage == Usage::NonIpRefusal {
-                                    return Err("the provider refused free usage for a non-IP reason; usque rotation stopped".into());
+                match verify_stable_exit_with_upstream(&upstream, STABLE_TRACE_BUDGET) {
+                    Ok(stable) if warp_active(&stable.warp) => {
+                        let (ip, warp, bucket) = (stable.ip, stable.warp, stable.bucket);
+                        if bucket != old_bucket
+                            && ledger.bucket_cooling_reason(&bucket, now_ms()).is_none()
+                        {
+                            let mut trial = config.clone();
+                            trial.usque_port = candidate.port;
+                            let mut probe_error = None;
+                            let usage = match run_probe_with_upstream(
+                                base,
+                                &trial,
+                                Some(upstream.clone()),
+                            ) {
+                                Ok((usage, _)) => usage,
+                                Err(error) => {
+                                    probe_error = Some(error);
+                                    Usage::Unverified
                                 }
-                                let eligible = usque_reconnect_eligible(
-                                    old_bucket, &bucket, &warp, false, usage,
-                                );
-                                match usage {
-                                    Usage::Works => ledger.mark_works(&bucket, now_ms()),
-                                    Usage::QuotaLimited => ledger.mark_quota(&bucket, now_ms()),
-                                    Usage::IpBlocked => ledger.mark_ip_blocked(&bucket, now_ms()),
-                                    Usage::NonIpRefusal => unreachable!(),
-                                    Usage::Unverified => ledger.mark_seen(&bucket, now_ms()),
-                                }
-                                ledger.save(&ledger_path)?;
-                                if eligible {
-                                    let mut children = owner
-                                        .lock()
-                                        .map_err(|_| "usque process lock is poisoned")?;
-                                    let new_port =
-                                        swap_live_usque_route(gateway, &mut children, candidate);
-                                    config.usque_port = new_port;
-                                    return Ok(true);
-                                }
-                                last_error = probe_error.unwrap_or_else(|| {
-                                    format!(
-                                        "reconnected usque exit {ip} failed rotation verification ({})",
-                                        usage.label()
-                                    )
-                                });
-                            } else if bucket == old_bucket {
-                                last_error =
-                                    "usque reconnect returned the current IP bucket".into();
-                            } else {
-                                last_error = "usque reconnect returned a cooling IP bucket".into();
+                            };
+                            if usage == Usage::NonIpRefusal {
+                                return Err("the provider refused free usage for a non-IP reason; usque rotation stopped".into());
                             }
+                            let eligible =
+                                usque_reconnect_eligible(old_bucket, &bucket, &warp, false, usage);
+                            match usage {
+                                Usage::Works => ledger.mark_works(&bucket, now_ms()),
+                                Usage::QuotaLimited => ledger.mark_quota(&bucket, now_ms()),
+                                Usage::IpBlocked => ledger.mark_ip_blocked(&bucket, now_ms()),
+                                Usage::NonIpRefusal => unreachable!(),
+                                Usage::Unverified => ledger.mark_seen(&bucket, now_ms()),
+                            }
+                            ledger.save(&ledger_path)?;
+                            if eligible {
+                                let mut children = owner
+                                    .lock()
+                                    .map_err(|_| "usque process lock is poisoned")?;
+                                let new_port =
+                                    swap_live_usque_route(gateway, &mut children, candidate);
+                                config.usque_port = new_port;
+                                return Ok(true);
+                            }
+                            last_error = probe_error.unwrap_or_else(|| {
+                                format!(
+                                    "reconnected usque exit {ip} failed rotation verification ({})",
+                                    usage.label()
+                                )
+                            });
+                        } else if bucket == old_bucket {
+                            last_error = "usque reconnect returned the current IP bucket".into();
                         } else {
-                            last_error = "Cloudflare trace returned an invalid IP bucket".into();
+                            last_error = "usque reconnect returned a cooling IP bucket".into();
                         }
                     }
-                    Ok((_, warp)) => {
-                        last_error = format!("Cloudflare trace reported warp={warp}");
+                    Ok(stable) => {
+                        last_error = format!("Cloudflare trace reported warp={}", stable.warp);
                     }
-                    Err(error) => last_error = error,
+                    Err(error) => last_error = error.to_string(),
                 }
             }
             Err(error) => last_error = error,
@@ -315,26 +310,24 @@ pub(crate) fn rotate_usque(
             }
         };
         let upstream = usque_upstream(candidate.port);
-        let (ip, _warp) = match trace_with_upstream(&upstream, Duration::from_secs(12)) {
-            Ok(trace) if warp_active(&trace.1) => trace,
-            Ok((_, warp)) => {
-                last_error = format!("Cloudflare trace reported warp={warp}");
+        let stable = match verify_stable_exit_with_upstream(&upstream, STABLE_TRACE_BUDGET) {
+            Ok(stable) if warp_active(&stable.warp) => stable,
+            Ok(stable) => {
+                last_error = format!("Cloudflare trace reported warp={}", stable.warp);
                 continue;
             }
             Err(err) => {
-                last_error = err;
+                last_error = err.to_string();
                 continue;
             }
         };
+        let ip = stable.ip;
         if previous_ip.as_deref() == Some(ip.as_str()) {
             last_error = "usque registration returned the previous exit IP".into();
             continue;
         }
         previous_ip = Some(ip.clone());
-        let Some(bucket) = bucket_key(&ip) else {
-            last_error = "Cloudflare trace returned an invalid IP bucket".into();
-            continue;
-        };
+        let bucket = stable.bucket;
         if (force_rotation && old_bucket.as_deref() == Some(bucket.as_str()))
             || !visited.insert(bucket.clone())
             || ledger.bucket_cooling_reason(&bucket, now_ms()).is_some()

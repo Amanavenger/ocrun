@@ -20,6 +20,22 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+pub(crate) fn cool_candidate_for_stability_error(
+    ledger: &mut Ledger,
+    candidate_id: &str,
+    now: i64,
+    error: &StableExitError,
+) {
+    match error {
+        StableExitError::UnstableBucket { .. } => {
+            ledger.cool_candidate(candidate_id, now, CANDIDATE_MAX_COOLDOWN_MS);
+        }
+        StableExitError::TraceFailed(_) | StableExitError::InvalidIp(_) => {
+            ledger.mark_candidate_failure(candidate_id, now);
+        }
+    }
+}
+
 pub(crate) fn rotate_proxy_pool(
     base: &Path,
     config: &mut Config,
@@ -71,16 +87,10 @@ pub(crate) fn rotate_proxy_pool(
         let mut trial = config.clone();
         trial.proxy_active = candidate.clone();
         trial.routing = true;
-        let first = trace_ip(&trial).and_then(|ip| {
-            bucket_key(&ip).ok_or_else(|| "Cloudflare trace returned an invalid IP".to_owned())
-        });
-        let second = trace_ip(&trial).and_then(|ip| {
-            bucket_key(&ip).ok_or_else(|| "Cloudflare trace returned an invalid IP".to_owned())
-        });
-        let (first, second) = match (first, second) {
-            (Ok(first), Ok(second)) => (first, second),
-            _ => {
-                ledger.mark_candidate_failure(&key, now);
+        let stable = match verify_stable_exit(&trial, STABLE_TRACE_BUDGET) {
+            Ok(stable) => stable,
+            Err(error) => {
+                cool_candidate_for_stability_error(&mut ledger, &key, now, &error);
                 if let Err(err) = ledger.save(&ledger_path) {
                     ledger_error = Some(err);
                     return true;
@@ -88,14 +98,7 @@ pub(crate) fn rotate_proxy_pool(
                 return false;
             }
         };
-        if first != second {
-            ledger.cool_candidate(&key, now, CANDIDATE_MAX_COOLDOWN_MS);
-            if let Err(err) = ledger.save(&ledger_path) {
-                ledger_error = Some(err);
-                return true;
-            }
-            return false;
-        }
+        let first = stable.bucket;
         if (force_rotation && old_bucket.as_deref() == Some(first.as_str()))
             || ledger.bucket_cooling_reason(&first, now).is_some()
         {

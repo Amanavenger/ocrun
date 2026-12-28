@@ -1,6 +1,8 @@
 use super::*;
 use clap::ValueEnum;
 use ocrun_egress::gateway::Gateway;
+use ocrun_egress::ledger::{Ledger, candidate_key, now_ms};
+use ocrun_egress::proxy::ProxySpec;
 use rusqlite::Connection;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -790,6 +792,179 @@ fn v2_console_markers_classify_correctly() {
         classify(false, "can only be used from within OpenCode"),
         Usage::NonIpRefusal
     );
+}
+
+#[test]
+fn content_policy_and_safety_filter_refusals_classify_as_non_ip_refusal() {
+    for sample in [
+        r#"{"error":{"code":"content_filter","message":"response filtered"}}"#,
+        "content_policy_violation: Your request was rejected as a result of our safety system.",
+        "The response was filtered due to the prompt triggering Azure OpenAI's content management policy",
+        "Blocked by safety filter (description contained prohibited content)",
+        "Your script was blocked due to content-policy violation",
+        "Anthropic API error: content moderation policy triggered",
+        "Error: safety_filter triggered",
+        "prompt was flagged as unsafe content",
+        "The model declined because this request violates our usage policy",
+        "Responsible AI policy violation",
+        "This response contains harmful content",
+        "This request may contain inappropriate content",
+    ] {
+        assert_eq!(
+            classify(false, sample),
+            Usage::NonIpRefusal,
+            "expected NonIpRefusal for: {sample}"
+        );
+    }
+
+    assert_eq!(
+        classify(false, "FreeTierError: free tier is not available"),
+        Usage::NonIpRefusal
+    );
+    assert_eq!(
+        classify(false, "FreeUsageLimitError: daily free limit"),
+        Usage::QuotaLimited
+    );
+    assert_eq!(
+        classify(false, "Your IP address has been blocked (abuse detected)"),
+        Usage::IpBlocked
+    );
+    assert_eq!(classify(true, "WC_OK"), Usage::Works);
+}
+
+#[test]
+fn double_trace_succeeds_for_matching_ipv4_and_ipv6_buckets() {
+    let mut v4 = vec![("203.0.113.9", "off"), ("203.0.113.9", "off")].into_iter();
+    let result = verify_stable_exit_with(Duration::from_secs(5), |_| {
+        let (ip, warp) = v4.next().unwrap();
+        Ok((ip.to_owned(), warp.to_owned()))
+    })
+    .unwrap();
+    assert_eq!(
+        result,
+        StableExit {
+            ip: "203.0.113.9".into(),
+            warp: "off".into(),
+            bucket: "203.0.113.9".into(),
+        }
+    );
+
+    let mut v6 = vec![
+        ("2001:db8:1:2::1", "on"),
+        ("2001:db8:1:2:aaaa:bbbb:cccc:dddd", "plus"),
+    ]
+    .into_iter();
+    let result = verify_stable_exit_with(Duration::from_secs(5), |_| {
+        let (ip, warp) = v6.next().unwrap();
+        Ok((ip.to_owned(), warp.to_owned()))
+    })
+    .unwrap();
+    assert_eq!(result.bucket, "2001:db8:1:2::/64");
+    assert_eq!(result.ip, "2001:db8:1:2:aaaa:bbbb:cccc:dddd");
+    assert_eq!(result.warp, "plus");
+}
+
+#[test]
+fn double_trace_preserves_inactive_warp_if_first_trace_was_not_active() {
+    let mut traces = vec![("203.0.113.9", "off"), ("203.0.113.9", "on")].into_iter();
+    let result = verify_stable_exit_with(Duration::from_secs(5), |_| {
+        let (ip, warp) = traces.next().unwrap();
+        Ok((ip.to_owned(), warp.to_owned()))
+    })
+    .unwrap();
+    assert!(!warp_active(&result.warp));
+}
+
+#[test]
+fn double_trace_mismatch_fails_and_cools_candidate_without_bucket_quarantine() {
+    let mut v4 = vec![("203.0.113.1", "on"), ("203.0.113.2", "on")].into_iter();
+    let err = verify_stable_exit_with(Duration::from_secs(5), |_| {
+        let (ip, warp) = v4.next().unwrap();
+        Ok((ip.to_owned(), warp.to_owned()))
+    })
+    .unwrap_err();
+    assert_eq!(
+        err,
+        StableExitError::UnstableBucket {
+            first: "203.0.113.1".into(),
+            second: "203.0.113.2".into(),
+        }
+    );
+
+    let mut ledger = Ledger::default();
+    let key = candidate_key("http://rotating.example:8080");
+    let now = now_ms();
+    cool_candidate_for_stability_error(&mut ledger, &key, now, &err);
+    assert!(ledger.candidate_cooling(&key, now + 1_000));
+    assert!(ledger.buckets.is_empty());
+    assert!(ledger.bucket_cooling_reason("203.0.113.1", now + 1_000).is_none());
+    assert!(ledger.bucket_cooling_reason("203.0.113.2", now + 1_000).is_none());
+
+    let mut v6 = vec![("2001:db8:1:2::1", "on"), ("2001:db8:1:3::1", "on")].into_iter();
+    let err = verify_stable_exit_with(Duration::from_secs(5), |_| {
+        let (ip, warp) = v6.next().unwrap();
+        Ok((ip.to_owned(), warp.to_owned()))
+    })
+    .unwrap_err();
+    assert_eq!(
+        err,
+        StableExitError::UnstableBucket {
+            first: "2001:db8:1:2::/64".into(),
+            second: "2001:db8:1:3::/64".into(),
+        }
+    );
+
+    let trace_err = StableExitError::TraceFailed("timeout".into());
+    let key2 = candidate_key("http://flaky.example:8080");
+    cool_candidate_for_stability_error(&mut ledger, &key2, now, &trace_err);
+    assert!(ledger.candidate_cooling(&key2, now + 1_000));
+    assert!(ledger.buckets.is_empty());
+}
+
+#[test]
+fn double_trace_enforces_one_shared_timeout_budget() {
+    let budget = Duration::from_millis(250);
+    let mut budgets_seen = Vec::new();
+    let mut call = 0;
+    let result = verify_stable_exit_with(budget, |remaining| {
+        budgets_seen.push(remaining);
+        call += 1;
+        if call == 1 {
+            thread::sleep(Duration::from_millis(120));
+        }
+        Ok(("203.0.113.9".into(), "on".into()))
+    });
+    assert!(result.is_ok());
+    assert_eq!(budgets_seen.len(), 2);
+    assert!(budgets_seen[1] < budgets_seen[0]);
+    assert!(budgets_seen[1] <= Duration::from_millis(150));
+
+    let mut second_called = false;
+    let exhausted = verify_stable_exit_with(Duration::from_millis(60), |_| {
+        if second_called {
+            panic!("second trace should not run after budget is exhausted");
+        }
+        thread::sleep(Duration::from_millis(90));
+        second_called = true;
+        Ok(("203.0.113.9".into(), "on".into()))
+    });
+    assert!(matches!(exhausted, Err(StableExitError::TraceFailed(_))));
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request);
+            thread::sleep(Duration::from_millis(400));
+        }
+    });
+    let upstream = ProxySpec::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+    let started = Instant::now();
+    let result = verify_stable_exit_with_upstream(&upstream, Duration::from_millis(120));
+    assert!(matches!(result, Err(StableExitError::TraceFailed(_))));
+    assert!(started.elapsed() < Duration::from_secs(2));
+    server.join().unwrap();
 }
 #[test]
 fn cloudflare_trace_request_respects_a_short_global_timeout() {
