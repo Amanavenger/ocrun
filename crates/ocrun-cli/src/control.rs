@@ -101,10 +101,20 @@ pub(crate) fn start_control(
     managed_usque: Arc<Mutex<Option<ManagedUsque>>>,
 ) -> Result<thread::JoinHandle<()>, String> {
     let listener = bind_control_listener(&socket)?;
-    start_control_with_listener(base, socket, stop, gateway, config, managed_usque, listener)
+    start_control_with_listener(
+        base,
+        socket,
+        stop,
+        gateway,
+        config,
+        managed_usque,
+        Arc::new(Mutex::new(AutoLimitSnapshot::default())),
+        listener,
+    )
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn start_control_with_listener(
     base: PathBuf,
     socket: PathBuf,
@@ -112,6 +122,7 @@ pub(crate) fn start_control_with_listener(
     gateway: Option<Arc<Gateway>>,
     config: Config,
     managed_usque: Arc<Mutex<Option<ManagedUsque>>>,
+    auto_limit: Arc<Mutex<AutoLimitSnapshot>>,
     claimed: ClaimedControlListener,
 ) -> Result<thread::JoinHandle<()>, String> {
     let cleanup_socket = socket.clone();
@@ -149,7 +160,13 @@ pub(crate) fn start_control_with_listener(
                     if let Some(proxy) = route["proxyActive"].as_str() { live_config.proxy_active = proxy.to_owned(); }
                 }
                 let answer = match method {
-                    "status" => json!({"ok":true,"backend":live_config.backend.to_string(),"generation":gateway.as_ref().map_or(0, |g| g.generation()),"connections":gateway.as_ref().map_or(0, |g| g.connection_count()),"oldConnections":gateway.as_ref().map_or(0, |g| g.old_connection_count()),"port":gateway.as_ref().map(|g| g.port())}),
+                    "status" => {
+                        let auto_rotate = auto_limit
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        json!({"ok":true,"backend":live_config.backend.to_string(),"routing":live_config.routing,"generation":gateway.as_ref().map_or(0, |g| g.generation()),"connections":gateway.as_ref().map_or(0, |g| g.connection_count()),"oldConnections":gateway.as_ref().map_or(0, |g| g.old_connection_count()),"port":gateway.as_ref().map(|g| g.port()),"autoRotate":auto_rotate})
+                    },
                     "swap" | "swap_direct" => match gateway.as_ref() {
                         Some(g) if method == "swap_direct" || request["upstream"].as_str() == Some("direct") || request["upstream"].is_null() => json!({"ok":true,"generation":g.set_direct()}),
                         Some(g) => match request["upstream"].as_str().ok_or_else(|| "upstream is missing".to_owned()).and_then(ProxySpec::parse) { Ok(spec) => json!({"ok":true,"generation":g.set_upstream(spec)}), Err(e) => json!({"ok":false,"error":e}) },

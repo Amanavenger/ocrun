@@ -421,7 +421,7 @@ fn extract_assistant_text(output: &str) -> String {
     }
 }
 
-fn strip_ansi(input: &str) -> String {
+pub(crate) fn strip_ansi(input: &str) -> String {
     let mut output = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(character) = chars.next() {

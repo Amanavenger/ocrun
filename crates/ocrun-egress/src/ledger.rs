@@ -22,6 +22,8 @@ pub const IP_BLOCK_QUARANTINE_MS: i64 = 24 * 60 * 60_000;
 /// First candidate cooldown after a transport failure; doubles with consecutive failures.
 pub const CANDIDATE_BASE_COOLDOWN_MS: i64 = 60_000;
 pub const CANDIDATE_MAX_COOLDOWN_MS: i64 = 10 * 60_000;
+/// Rolling window for the hourly rotation budget (1 hour).
+pub const ROTATION_WINDOW_MS: u64 = 3_600_000;
 const MAX_BUCKETS: usize = 512;
 const MAX_CANDIDATES: usize = 256;
 
@@ -94,6 +96,9 @@ pub struct CandidateState {
 pub struct Ledger {
     pub buckets: BTreeMap<String, BucketState>,
     pub candidates: BTreeMap<String, CandidateState>,
+    /// Timestamps (ms since UNIX epoch) of rotation attempts in the rolling 1-hour window.
+    /// Defaults to empty when loading legacy ledger JSON files without this field.
+    pub rotation_timestamps_ms: Vec<u64>,
 }
 
 impl Ledger {
@@ -131,6 +136,9 @@ impl Ledger {
                 query_candidate_limit(key, item, &mut ledger);
             }
         }
+        if let Some(items) = value.get("rotationTimestampsMs").and_then(Value::as_array) {
+            ledger.rotation_timestamps_ms = items.iter().filter_map(Value::as_u64).collect();
+        }
         ledger
     }
 
@@ -162,8 +170,13 @@ impl Ledger {
                 }),
             );
         }
-        let body =
-            json!({ "version": 1, "buckets": buckets, "candidates": candidates }).to_string();
+        let body = json!({
+            "version": 1,
+            "buckets": buckets,
+            "candidates": candidates,
+            "rotationTimestampsMs": copy.rotation_timestamps_ms,
+        })
+        .to_string();
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)
                 .map_err(|e| format!("could not create the ledger folder: {e}"))?;
@@ -213,6 +226,36 @@ impl Ledger {
                 .collect();
             self.candidates.retain(|key, _| keep.contains(key));
         }
+        self.prune_rotations(now);
+    }
+
+    pub fn prune_rotations(&mut self, now: i64) {
+        let cutoff = (now.max(0) as u64).saturating_sub(ROTATION_WINDOW_MS);
+        self.rotation_timestamps_ms.retain(|&ts| ts >= cutoff);
+    }
+
+    pub fn rotations_in_last_hour(&self, now: i64) -> usize {
+        let cutoff = (now.max(0) as u64).saturating_sub(ROTATION_WINDOW_MS);
+        self.rotation_timestamps_ms
+            .iter()
+            .filter(|&&ts| ts >= cutoff)
+            .count()
+    }
+
+    pub fn can_rotate(&self, now: i64, max_per_hour: u32) -> bool {
+        self.rotations_in_last_hour(now) < max_per_hour as usize
+    }
+
+    pub fn record_rotation(&mut self, now: i64) {
+        self.prune_rotations(now);
+        self.rotation_timestamps_ms.push(now.max(0) as u64);
+    }
+
+    /// Loads the ledger, appends one rotation attempt timestamp, and atomically persists it.
+    pub fn record_rotation_atomic(path: &Path, now: i64) -> Result<(), String> {
+        let mut ledger = Self::load(path);
+        ledger.record_rotation(now);
+        ledger.save(path)
     }
 
     pub fn bucket(&self, key: &str) -> Option<&BucketState> {
@@ -420,5 +463,43 @@ mod tests {
         let before = ledger.buckets.clone();
         ledger.mark_candidate_failure(&candidate_key("http://b:8080"), now);
         assert_eq!(ledger.buckets, before);
+    }
+
+    #[test]
+    fn rolling_hourly_rotation_budget_prunes_and_loads_legacy_ledger() {
+        let path = std::env::temp_dir().join(format!(
+            "ocrun-ledger-rotations-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        // Legacy JSON without rotationTimestampsMs must load cleanly.
+        std::fs::write(&path, r#"{"version":1,"buckets":{},"candidates":{}}"#).unwrap();
+        let mut ledger = Ledger::load(&path);
+        assert!(ledger.rotation_timestamps_ms.is_empty());
+
+        let now = now_ms();
+        let expired = (now as u64).saturating_sub(ROTATION_WINDOW_MS + 1);
+        let boundary = (now as u64).saturating_sub(ROTATION_WINDOW_MS);
+        ledger.rotation_timestamps_ms = vec![expired, boundary, now as u64];
+        assert_eq!(ledger.rotations_in_last_hour(now), 2);
+        assert!(ledger.can_rotate(now, 3));
+        assert!(!ledger.can_rotate(now, 2));
+
+        ledger.prune_rotations(now);
+        assert_eq!(ledger.rotation_timestamps_ms, vec![boundary, now as u64]);
+
+        // Replace boundary with a timestamp safely inside the window before save() prunes at now_ms().
+        let recent = (now as u64).saturating_sub(60_000);
+        ledger.rotation_timestamps_ms = vec![recent, now as u64];
+        ledger.record_rotation(now);
+        assert_eq!(ledger.rotations_in_last_hour(now), 3);
+        ledger.save(&path).unwrap();
+
+        Ledger::record_rotation_atomic(&path, now).unwrap();
+        let reloaded = Ledger::load(&path);
+        assert_eq!(reloaded.rotations_in_last_hour(now), 4);
+        assert!(!reloaded.can_rotate(now, 4));
+        assert!(reloaded.can_rotate(now, 5));
+        let _ = std::fs::remove_file(&path);
     }
 }

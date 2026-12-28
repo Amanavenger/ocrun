@@ -471,6 +471,9 @@ pub(crate) fn run(base: &Path, config: &Config, direct: bool, args: RunArgs) -> 
         new_gateway(&gateway_config)?
     };
     let ctl_stop = Arc::new(AtomicBool::new(false));
+    let mut initial_auto_limit = load_auto_limit_state(base);
+    initial_auto_limit.enabled = !direct && gateway.is_some() && config.auto_rotate;
+    let auto_limit_state = Arc::new(Mutex::new(initial_auto_limit));
     #[cfg(unix)]
     let ctl_thread = if !direct {
         Some(start_control_with_listener(
@@ -480,6 +483,7 @@ pub(crate) fn run(base: &Path, config: &Config, direct: bool, args: RunArgs) -> 
             gateway.clone(),
             gateway_config.clone(),
             Arc::clone(&managed_usque),
+            Arc::clone(&auto_limit_state),
             claimed_listener
                 .take()
                 .ok_or_else(|| "control socket was not claimed".to_owned())?,
@@ -496,6 +500,17 @@ pub(crate) fn run(base: &Path, config: &Config, direct: bool, args: RunArgs) -> 
             gateway.clone(),
             gateway_config.clone(),
             Arc::clone(&managed_usque),
+        )?)
+    } else {
+        None
+    };
+    let watcher_stop = Arc::new(StopSignal::new());
+    let watcher_thread = if !direct && gateway.is_some() && config.auto_rotate {
+        Some(spawn_auto_limit_watcher(
+            base.to_path_buf(),
+            ctl_path.clone(),
+            Arc::clone(&watcher_stop),
+            Arc::clone(&auto_limit_state),
         )?)
     } else {
         None
@@ -518,6 +533,7 @@ pub(crate) fn run(base: &Path, config: &Config, direct: bool, args: RunArgs) -> 
         }
         Err(e) => Err(format!("could not start OpenCode: {e}")),
     };
+    watcher_stop.stop();
     stop_isolated_engine(base);
     ctl_stop.store(true, Ordering::Release);
     #[cfg(unix)]
@@ -527,8 +543,21 @@ pub(crate) fn run(base: &Path, config: &Config, direct: bool, args: RunArgs) -> 
     if let Some(g) = gateway {
         g.shutdown();
     }
-    if let Some(join) = ctl_thread {
+    if let Some(join) = watcher_thread {
         let _ = join.join();
+    }
+    if let Some(join) = ctl_thread {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let _ = thread::Builder::new()
+            .name("ocrun-ctl-join".into())
+            .spawn(move || {
+                let _ = join.join();
+                let _ = tx.send(());
+            });
+        let _ = rx.recv_timeout(Duration::from_secs(3));
+    }
+    if let Ok(mut guard) = managed_usque.try_lock() {
+        guard.take();
     }
     drop(signal_forwarding);
     let status = status?;

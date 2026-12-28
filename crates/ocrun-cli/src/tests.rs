@@ -716,6 +716,7 @@ fn status_outputs_redact_credentials() {
         tor_password: "TORSECRET".into(),
         ..Config::default()
     };
+    let auto_rotate = AutoLimitSnapshot::default();
     let details = StatusDetails {
         live: None,
         trace: None,
@@ -728,6 +729,9 @@ fn status_outputs_redact_credentials() {
         cooldown: None,
         ledger_buckets: 0,
         ledger_candidates: 0,
+        rotations_last_hour: 0,
+        max_rotations_per_hour: DEFAULT_MAX_ROTATIONS_PER_HOUR,
+        auto_rotate: &auto_rotate,
     };
     let (data, text) = status_outputs(&config, &details);
     let json_text = data.to_string();
@@ -748,6 +752,10 @@ fn usque_status_shows_binary_config_warp_and_cooldown_without_warp_cli_fields() 
         routing: true,
         ..Config::default()
     };
+    let auto_rotate = AutoLimitSnapshot {
+        enabled: true,
+        ..AutoLimitSnapshot::default()
+    };
     let details = StatusDetails {
         live: None,
         trace: None,
@@ -760,8 +768,15 @@ fn usque_status_shows_binary_config_warp_and_cooldown_without_warp_cli_fields() 
         cooldown: Some("12:34"),
         ledger_buckets: 0,
         ledger_candidates: 0,
+        rotations_last_hour: 4,
+        max_rotations_per_hour: 30,
+        auto_rotate: &auto_rotate,
     };
     let (data, text) = status_outputs(&config, &details);
+    assert!(text.contains("auto-rotate: on (4/30 in last hour)"));
+    assert_eq!(data["autoRotate"]["enabled"], true);
+    assert_eq!(data["autoRotate"]["rotationsLastHour"], 4);
+    assert_eq!(data["autoRotate"]["maxRotationsPerHour"], 30);
     assert!(text.contains("usque: /opt/homebrew/bin/usque (usque-config.json: exists)"));
     assert!(text.contains("WARP tunnel: on"));
     assert!(text.contains("usque cooldown: until 12:34"));
@@ -1116,4 +1131,424 @@ fn purge_isolated_identity_keeps_paid_provider_keys_and_global_state() {
             .contains("global")
     );
     let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn quota_log_matcher_matches_real_v2_fixtures_and_rejects_false_positives() {
+    let tp1 = r#"timestamp=2026-12-27T06:00:40.078Z level=ERROR run=065d6799 message="Failed to drain Session" cause="AI.Error: Free usage limit reached. ... [cause]: AI.Error.QuotaExceeded: Free usage limit reached..." role=server sessionID=ses_1"#;
+    let tp2 = r#"timestamp=2026-12-27T10:30:07.444Z level=WARN run=eea50e21 message="background compaction failed" cause="Cause([Fail({\"error\":{\"type\":\"provider.free-limit\",\"status\":429,\"response\":{\"body\":\"{\\\"error\\\":{\\\"type\\\":\\\"FreeUsageLimitError\\\"}}\"}}})])" role=server"#;
+    let tp_ansi = "\u{1b}[31mtimestamp=2026-12-27T10:30:07.444Z \u{1b}[1mlevel=ERROR\u{1b}[0m message=\"failed\" cause=\"\u{1b}[33mAI.Error.QuotaExceeded\u{1b}[0m\"";
+    let tp_unescaped = r#"timestamp=2026-12-27T10:30:07.444Z level=ERROR cause='{"error":{"type":"provider.free-limit"}}'"#;
+    let tp_free_usage_unescaped = r#"timestamp=2026-12-27T10:30:07.444Z level=WARN cause='{"error":{"type":"FreeUsageLimitError"}}'"#;
+
+    for line in [tp1, tp2, tp_ansi, tp_unescaped, tp_free_usage_unescaped] {
+        assert!(is_quota_limit_log_line(line), "expected match: {line}");
+    }
+
+    let fp1 = r#"timestamp=2026-12-26T18:47:32.939Z level=INFO run=251c8acc message="watcher stopped" path=/Users/aman/.local/share/ocrun type=entries http.span=429 role=server"#;
+    let fp2 = r#"timestamp=2026-12-27T13:47:49.035Z level=WARN run=eea50e21 message="mcp reconnect failed" server=context7 error="Version negotiation probe failed: Proxy refused to open a tunnel: 502 Bad Gateway" http.span=4290 role=server"#;
+    let fp3 = r#"timestamp=2026-12-27T13:48:00.000Z level=ERROR run=eea50e21 message="request failed" cause="FreeTierError: free tier is not available in your region" role=server"#;
+    let fp4 = r#"timestamp=2026-12-27T13:48:01.000Z level=ERROR run=eea50e21 message="request failed" cause="content_policy_violation: blocked by safety filter" role=server"#;
+    let fp_bare_429 = r#"timestamp=2026-12-27T13:48:02.000Z level=ERROR message="upstream returned 429" http.span=429"#;
+    let fp_info_quota = r#"timestamp=2026-12-27T13:48:03.000Z level=INFO message="AI.Error.QuotaExceeded""#;
+    let fp_free_tier_with_quota = r#"timestamp=2026-12-27T13:48:04.000Z level=ERROR message="FreeTierError: Free usage limit reached (FreeUsageLimitError)" role=server"#;
+
+    for line in [fp1, fp2, fp3, fp4, fp_bare_429, fp_info_quota, fp_free_tier_with_quota] {
+        assert!(
+            !is_quota_limit_log_line(line),
+            "expected no match: {line}"
+        );
+    }
+}
+
+#[test]
+fn log_cursor_skips_history_handles_creation_truncation_inode_change_and_partials() {
+    let base = std::env::temp_dir().join(format!("ocrun-log-cursor-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let log = isolated_log_path(&base);
+    assert!(log.ends_with("engine/data/opencode/log/opencode.log"));
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+
+    let quota_a = "timestamp=1 level=ERROR message=\"AI.Error.QuotaExceeded\"";
+    let quota_b = "timestamp=2 level=WARN message=\"Free usage limit reached\"";
+
+    // File does not exist at startup -> reads from byte 0 once created.
+    let mut created_cursor = LogCursor::at_eof(&log);
+    assert!(created_cursor.poll(&log).is_empty());
+    fs::write(&log, format!("{quota_a}\n")).unwrap();
+    assert_eq!(created_cursor.poll(&log), vec![quota_a.to_owned()]);
+
+    // Existing historical lines before startup are skipped (start at EOF).
+    let mut eof_cursor = LogCursor::at_eof(&log);
+    assert!(eof_cursor.poll(&log).is_empty());
+
+    // Partial line without trailing newline waits until completed.
+    let mut file = fs::OpenOptions::new().append(true).open(&log).unwrap();
+    write!(file, "{quota_a}").unwrap();
+    file.flush().unwrap();
+    assert!(eof_cursor.poll(&log).is_empty());
+    writeln!(file).unwrap();
+    file.flush().unwrap();
+    assert_eq!(eof_cursor.poll(&log), vec![quota_a.to_owned()]);
+
+    // Burst of multiple quota lines in one poll returns both lines (caller coalesces to one hit).
+    writeln!(file, "{quota_a}\n{quota_b}").unwrap();
+    file.flush().unwrap();
+    let burst = eof_cursor.poll(&log);
+    assert_eq!(burst.len(), 2);
+    assert_eq!(
+        burst.iter().filter(|l| is_quota_limit_log_line(l)).count(),
+        2
+    );
+
+    // Advance to EOF skips stale lines written during an in-flight rotation.
+    writeln!(file, "{quota_a}").unwrap();
+    file.flush().unwrap();
+    eof_cursor.advance_to_eof(&log);
+    assert!(eof_cursor.poll(&log).is_empty());
+
+    // Truncation (len < offset) resets offset to 0.
+    fs::write(&log, format!("{quota_b}\n")).unwrap();
+    assert_eq!(eof_cursor.poll(&log), vec![quota_b.to_owned()]);
+
+    // Inode replacement (rename new file over log, even if longer than previous offset) resets to 0.
+    let replacement = log.with_extension("log.new");
+    let padded = format!("{quota_a} padding={}\n", "x".repeat(128));
+    fs::write(&replacement, &padded).unwrap();
+    fs::rename(&replacement, &log).unwrap();
+    assert_eq!(eof_cursor.poll(&log), vec![padded.trim_end().to_owned()]);
+
+    // Per-poll read cap splits large appends cleanly.
+    fs::write(&log, "line1\nline2\nline3\n").unwrap();
+    let mut capped = LogCursor::default();
+    assert_eq!(capped.poll_with_limit(&log, 8), vec!["line1".to_owned()]);
+    assert_eq!(capped.poll_with_limit(&log, 20), vec!["line2".to_owned(), "line3".to_owned()]);
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn auto_limit_cooldown_and_exponential_failure_backoff() {
+    let mut policy = CooldownPolicy::default();
+    let t0 = Instant::now();
+    assert!(policy.can_trigger(t0));
+
+    assert_eq!(policy.record_success(t0), Duration::from_secs(90));
+    assert!(!policy.can_trigger(t0 + Duration::from_secs(89)));
+    assert!(policy.can_trigger(t0 + Duration::from_secs(90)));
+
+    let t1 = t0 + Duration::from_secs(100);
+    assert_eq!(policy.record_failure(t1), Duration::from_secs(30));
+    assert!(!policy.can_trigger(t1 + Duration::from_secs(29)));
+    assert!(policy.can_trigger(t1 + Duration::from_secs(30)));
+    assert_eq!(policy.record_failure(t1), Duration::from_secs(60));
+    assert_eq!(policy.record_failure(t1), Duration::from_secs(120));
+    assert_eq!(policy.record_failure(t1), Duration::from_secs(300));
+    assert_eq!(policy.record_failure(t1), Duration::from_secs(600));
+    assert_eq!(policy.record_failure(t1), Duration::from_secs(600));
+    assert_eq!(policy.consecutive_failures(), 6);
+
+    assert_eq!(policy.record_success(t1), Duration::from_secs(90));
+    assert_eq!(policy.consecutive_failures(), 0);
+}
+
+#[test]
+fn auto_rotate_config_defaults_and_cli_flags_parse() {
+    let default_cfg = Config::default();
+    assert!(!default_cfg.auto_rotate);
+    assert_eq!(default_cfg.max_rotations_per_hour, 30);
+
+    let legacy: Config = serde_json::from_str(r#"{"backend":"warp","routing":true}"#).unwrap();
+    assert!(!legacy.auto_rotate);
+    assert_eq!(legacy.max_rotations_per_hour, 30);
+
+    let flag_on = Cli::try_parse_from(["ocrun", "--auto-rotate"]).unwrap();
+    assert!(flag_on.auto_rotate);
+    assert!(!flag_on.no_auto_rotate);
+
+    let flag_off = Cli::try_parse_from(["ocrun", "--no-auto-rotate"]).unwrap();
+    assert!(!flag_off.auto_rotate);
+    assert!(flag_off.no_auto_rotate);
+
+    assert!(Cli::try_parse_from(["ocrun", "--auto-rotate", "--no-auto-rotate"]).is_err());
+
+    let sub_on = Cli::try_parse_from(["ocrun", "auto-rotate", "on"]).unwrap();
+    assert!(matches!(
+        sub_on.command,
+        Some(Commands::AutoRotate {
+            mode: RoutingMode::On
+        })
+    ));
+    let sub_off = Cli::try_parse_from(["ocrun", "auto-rotate", "off"]).unwrap();
+    assert!(matches!(
+        sub_off.command,
+        Some(Commands::AutoRotate {
+            mode: RoutingMode::Off
+        })
+    ));
+}
+
+#[test]
+fn rotate_impl_enforces_hourly_cap_and_force_bypasses_while_recording() {
+    let base = std::env::temp_dir().join(format!("ocrun-rotate-cap-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let ledger_path = base.join("egress-ledger.json");
+    let now = now_ms();
+    let mut ledger = Ledger::default();
+    ledger.record_rotation(now);
+    ledger.record_rotation(now);
+    ledger.save(&ledger_path).unwrap();
+
+    let mut config = Config {
+        backend: Backend::Proxy,
+        proxy_pool: String::new(),
+        max_rotations_per_hour: 2,
+        ..Config::default()
+    };
+
+    let err = rotate_impl(&base, &mut config, None, false, None, None).unwrap_err();
+    assert!(err.contains("hourly rotation limit reached (2/2 in last hour)"));
+    assert_eq!(Ledger::load(&ledger_path).rotations_in_last_hour(now), 2);
+
+    // force=true bypasses the hourly cap and still records the attempt before running the backend.
+    let err = rotate_impl(&base, &mut config, None, true, None, None).unwrap_err();
+    assert!(!err.contains("hourly rotation limit reached"));
+    assert_eq!(Ledger::load(&ledger_path).rotations_in_last_hour(now), 3);
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+fn auto_limit_watcher_coalesces_burst_and_exits_quickly_when_stopped() {
+    use std::os::unix::net::UnixListener;
+
+    let base = PathBuf::from("/tmp").join(format!("ocwatch-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let log = isolated_log_path(&base);
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let quota_line = r#"timestamp=2026-12-27T06:00:40.078Z level=ERROR run=065d6799 message="Failed" cause="AI.Error.QuotaExceeded: Free usage limit reached" role=server"#;
+    // Historical line written before watcher starts must be ignored.
+    fs::write(&log, format!("{quota_line}\n")).unwrap();
+
+    let socket = base.join("ctl.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let rotate_count = Arc::new(AtomicU64::new(0));
+    let rotate_count_srv = Arc::clone(&rotate_count);
+    let server = thread::spawn(move || {
+        // First two connections: status + rotate (completes cleanly).
+        for expected in ["status", "rotate"] {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["method"], expected);
+            let resp = if expected == "status" {
+                json!({"ok":true,"backend":"proxy","routing":true,"port":45678})
+            } else {
+                assert_eq!(req["force"], false);
+                rotate_count_srv.fetch_add(1, Ordering::Relaxed);
+                json!({"ok":true,"rotated":true,"backend":"proxy","generation":2})
+            };
+            writeln!(reader.get_mut(), "{resp}").unwrap();
+        }
+    });
+
+    let stop = Arc::new(StopSignal::new());
+    let runtime = Arc::new(Mutex::new(AutoLimitSnapshot {
+        enabled: true,
+        ..AutoLimitSnapshot::default()
+    }));
+    let handle = spawn_auto_limit_watcher(
+        base.clone(),
+        socket.clone(),
+        Arc::clone(&stop),
+        Arc::clone(&runtime),
+    )
+    .unwrap();
+
+    // Wait briefly so watcher starts at EOF, then append a burst of 3 quota lines.
+    thread::sleep(Duration::from_millis(150));
+    let mut file = fs::OpenOptions::new().append(true).open(&log).unwrap();
+    writeln!(file, "{quota_line}\n{quota_line}\n{quota_line}").unwrap();
+    file.flush().unwrap();
+
+    server.join().unwrap();
+    // Let the watcher record the completed result and enter cooldown.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if runtime
+            .lock()
+            .unwrap()
+            .last_result
+            .as_deref()
+            == Some("rotated")
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(rotate_count.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        runtime.lock().unwrap().last_result.as_deref(),
+        Some("rotated")
+    );
+    assert!(runtime.lock().unwrap().cooldown_until_ms.is_some());
+
+    let stop_started = Instant::now();
+    stop.stop();
+    handle.join().unwrap();
+    assert!(stop_started.elapsed() < Duration::from_millis(500));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+fn interruptible_ctl_request_exits_quickly_when_stopped_mid_flight() {
+    use std::os::unix::net::UnixListener;
+
+    let base = PathBuf::from("/tmp").join(format!("ocint-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let socket = base.join("ctl.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let release = Arc::new(AtomicBool::new(false));
+    let release_srv = Arc::clone(&release);
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        let _ = reader.read_line(&mut line);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !release_srv.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+    });
+
+    let stop = Arc::new(StopSignal::new());
+    let stop_trigger = Arc::clone(&stop);
+    let killer = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(120));
+        stop_trigger.stop();
+    });
+
+    let started = Instant::now();
+    let err = ctl_request_interruptible(
+        &socket,
+        json!({"method":"rotate","force":false}),
+        CTL_LONG_TIMEOUT,
+        &stop,
+    )
+    .unwrap_err();
+    assert!(err.contains("stopped"));
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    release.store(true, Ordering::Release);
+    killer.join().unwrap();
+    server.join().unwrap();
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+fn auto_limit_normalizes_and_records_interrupted_rotating_state() {
+    use std::os::unix::net::UnixListener;
+
+    let base = PathBuf::from("/tmp").join(format!("ocintr-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let log = isolated_log_path(&base);
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    fs::write(&log, "").unwrap();
+
+    // Persisted stale "rotating" state normalizes to "interrupted" on load.
+    fs::write(
+        auto_limit_state_path(&base),
+        r#"{"enabled":true,"lastResult":"rotating"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        load_auto_limit_state(&base).last_result.as_deref(),
+        Some("interrupted")
+    );
+    fs::write(
+        auto_limit_state_path(&base),
+        r#"{"enabled":true,"lastResult":"rotated"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        load_auto_limit_state(&base).last_result.as_deref(),
+        Some("rotated")
+    );
+
+    // Stopping while rotate is mid-flight transitions both runtime and persisted state to "interrupted".
+    let socket = base.join("ctl.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let rotate_started = Arc::new(AtomicBool::new(false));
+    let rotate_started_srv = Arc::clone(&rotate_started);
+    let release = Arc::new(AtomicBool::new(false));
+    let release_srv = Arc::clone(&release);
+    let server = thread::spawn(move || {
+        for expected in ["status", "rotate"] {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            let req: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["method"], expected);
+            if expected == "status" {
+                let _ = writeln!(
+                    reader.get_mut(),
+                    "{}",
+                    json!({"ok":true,"backend":"proxy","routing":true,"port":45678})
+                );
+            } else {
+                rotate_started_srv.store(true, Ordering::Release);
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !release_srv.load(Ordering::Acquire) && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+    });
+
+    let stop = Arc::new(StopSignal::new());
+    let runtime = Arc::new(Mutex::new(AutoLimitSnapshot {
+        enabled: true,
+        ..AutoLimitSnapshot::default()
+    }));
+    let handle = spawn_auto_limit_watcher(
+        base.clone(),
+        socket.clone(),
+        Arc::clone(&stop),
+        Arc::clone(&runtime),
+    )
+    .unwrap();
+
+    thread::sleep(Duration::from_millis(100));
+    let quota_line = r#"timestamp=2026-12-27T06:00:40.078Z level=ERROR message="AI.Error.QuotaExceeded""#;
+    fs::write(&log, format!("{quota_line}\n")).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !rotate_started.load(Ordering::Acquire) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(rotate_started.load(Ordering::Acquire));
+
+    stop.stop();
+    handle.join().unwrap();
+    release.store(true, Ordering::Release);
+    server.join().unwrap();
+
+    assert_eq!(
+        runtime.lock().unwrap().last_result.as_deref(),
+        Some("interrupted")
+    );
+    let persisted: Value =
+        serde_json::from_slice(&fs::read(auto_limit_state_path(&base)).unwrap()).unwrap();
+    assert_eq!(persisted["lastResult"], "interrupted");
+
+    let _ = fs::remove_dir_all(&base);
 }

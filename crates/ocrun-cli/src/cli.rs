@@ -29,6 +29,10 @@ use std::time::{Duration, Instant};
 pub(crate) struct Cli {
     #[arg(long, global = true)]
     pub(crate) direct: bool,
+    #[arg(long, global = true, conflicts_with = "no_auto_rotate")]
+    pub(crate) auto_rotate: bool,
+    #[arg(long, global = true, conflicts_with = "auto_rotate")]
+    pub(crate) no_auto_rotate: bool,
     #[command(subcommand)]
     pub(crate) command: Option<Commands>,
 }
@@ -86,6 +90,9 @@ pub(crate) enum Commands {
         backend: Backend,
     },
     Routing {
+        mode: RoutingMode,
+    },
+    AutoRotate {
         mode: RoutingMode,
     },
     Proxy {

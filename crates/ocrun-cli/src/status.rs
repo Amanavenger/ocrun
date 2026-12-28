@@ -32,6 +32,9 @@ pub(crate) struct StatusDetails<'a> {
     pub(crate) cooldown: Option<&'a str>,
     pub(crate) ledger_buckets: usize,
     pub(crate) ledger_candidates: usize,
+    pub(crate) rotations_last_hour: usize,
+    pub(crate) max_rotations_per_hour: u32,
+    pub(crate) auto_rotate: &'a AutoLimitSnapshot,
 }
 
 pub(crate) fn status_outputs(config: &Config, details: &StatusDetails<'_>) -> (Value, String) {
@@ -42,7 +45,17 @@ pub(crate) fn status_outputs(config: &Config, details: &StatusDetails<'_>) -> (V
         "gateway": details.live,
         "trace": details.trace.map(|(ip, warp)| json!({"ip":ip,"warp":warp})),
         "torPortOwner": details.tor_owner,
-        "ledger": {"buckets":details.ledger_buckets,"candidates":details.ledger_candidates}
+        "ledger": {"buckets":details.ledger_buckets,"candidates":details.ledger_candidates},
+        "autoRotate": {
+            "enabled": details.auto_rotate.enabled,
+            "lastTriggerMs": details.auto_rotate.last_trigger_ms,
+            "lastResult": details.auto_rotate.last_result,
+            "lastError": details.auto_rotate.last_error,
+            "cooldownUntilMs": details.auto_rotate.cooldown_until_ms,
+            "consecutiveFailures": details.auto_rotate.consecutive_failures,
+            "rotationsLastHour": details.rotations_last_hour,
+            "maxRotationsPerHour": details.max_rotations_per_hour,
+        }
     });
     match config.backend {
         Backend::Warp => {
@@ -129,6 +142,37 @@ pub(crate) fn status_outputs(config: &Config, details: &StatusDetails<'_>) -> (V
         "ledger: {} buckets, {} candidates\n",
         details.ledger_buckets, details.ledger_candidates
     ));
+    text.push_str(&format!(
+        "auto-rotate: {} ({}/{} in last hour)\n",
+        if details.auto_rotate.enabled {
+            "on"
+        } else {
+            "off"
+        },
+        details.rotations_last_hour,
+        details.max_rotations_per_hour,
+    ));
+    if let Some(ts) = details.auto_rotate.last_trigger_ms {
+        let result = details
+            .auto_rotate
+            .last_result
+            .as_deref()
+            .unwrap_or("unknown");
+        text.push_str(&format!("auto-rotate last: {} ({result})\n", local_time(ts)));
+    }
+    if let Some(error) = details.auto_rotate.last_error.as_deref() {
+        text.push_str(&format!("auto-rotate error: {error}\n"));
+    }
+    if let Some(until) = details
+        .auto_rotate
+        .cooldown_until_ms
+        .filter(|&until| until > now_ms())
+    {
+        text.push_str(&format!(
+            "auto-rotate cooldown: until {}\n",
+            local_time(until)
+        ));
+    }
     (data, text)
 }
 
@@ -176,6 +220,24 @@ pub(crate) fn status(base: &Path, config: &Config, as_json: bool) -> Result<(), 
     let cd = (matches!(config.backend, Backend::Warp | Backend::Usque) && cd_until > now_ms())
         .then(|| local_time(cd_until));
     let ledger = Ledger::load(&base.join("egress-ledger.json"));
+    let now = now_ms();
+    let rotations_last_hour = ledger.rotations_in_last_hour(now);
+    let mut auto_rotate = live
+        .as_ref()
+        .and_then(|resp| resp.get("autoRotate"))
+        .and_then(|val| serde_json::from_value::<AutoLimitSnapshot>(val.clone()).ok())
+        .unwrap_or_else(|| {
+            let mut persisted = load_auto_limit_state(base);
+            persisted.enabled = config.auto_rotate;
+            persisted
+        });
+    if live.is_none()
+        && auto_rotate
+            .cooldown_until_ms
+            .is_some_and(|until| until <= now)
+    {
+        auto_rotate.cooldown_until_ms = None;
+    }
     let warp_tunnel = trace
         .as_ref()
         .map(|(_, state)| state.as_str())
@@ -192,6 +254,9 @@ pub(crate) fn status(base: &Path, config: &Config, as_json: bool) -> Result<(), 
         cooldown: cd.as_deref(),
         ledger_buckets: ledger.buckets.len(),
         ledger_candidates: ledger.candidates.len(),
+        rotations_last_hour,
+        max_rotations_per_hour: config.max_rotations_per_hour,
+        auto_rotate: &auto_rotate,
     };
     let (data, text) = status_outputs(config, &details);
     if as_json {

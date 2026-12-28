@@ -49,6 +49,22 @@ pub(crate) fn rotate_impl(
         config.backend = backend;
     }
     config.routing = true;
+    if config.backend == Backend::Wireguard {
+        return Err(wireguard::rotation_error());
+    }
+    let ledger_path = base.join("egress-ledger.json");
+    let now = now_ms();
+    if !force_rotation {
+        let ledger = Ledger::load(&ledger_path);
+        if !ledger.can_rotate(now, config.max_rotations_per_hour) {
+            let count = ledger.rotations_in_last_hour(now);
+            return Err(format!(
+                "hourly rotation limit reached ({count}/{} in last hour); wait for the window to reset or pass --force",
+                config.max_rotations_per_hour
+            ));
+        }
+    }
+    Ledger::record_rotation_atomic(&ledger_path, now)?;
     let changed = match config.backend {
         Backend::Proxy => rotate_proxy_pool(base, config, force_rotation)?,
         Backend::Tor => rotate_tor(base, config, force_rotation)?,

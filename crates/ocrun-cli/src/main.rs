@@ -1,5 +1,6 @@
 #![allow(unused_imports)]
 
+mod auto_limit;
 mod backends;
 mod bench;
 mod cli;
@@ -12,6 +13,7 @@ mod purge;
 mod status;
 mod trace;
 
+pub(crate) use auto_limit::*;
 pub(crate) use backends::*;
 pub(crate) use bench::*;
 pub(crate) use cli::*;
@@ -76,7 +78,14 @@ fn execute(cli: Cli) -> Result<(), String> {
         .command
         .unwrap_or(Commands::Run(RunArgs { args: Vec::new() }))
     {
-        Commands::Run(args) => run(&base, &config, direct, args),
+        Commands::Run(args) => {
+            if cli.auto_rotate {
+                config.auto_rotate = true;
+            } else if cli.no_auto_rotate {
+                config.auto_rotate = false;
+            }
+            run(&base, &config, direct, args)
+        }
         Commands::Rotate {
             force_backend,
             force,
@@ -130,6 +139,15 @@ fn execute(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Commands::Routing { mode } => routing(&base, &mut config, mode),
+        Commands::AutoRotate { mode } => {
+            config.auto_rotate = matches!(mode, RoutingMode::On);
+            save_config(&base, &config)?;
+            println!(
+                "auto-rotate: {}",
+                if config.auto_rotate { "on" } else { "off" }
+            );
+            Ok(())
+        }
         Commands::Proxy {
             command: ProxyCommand::Set { url_or_file },
         } => {

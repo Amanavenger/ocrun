@@ -21,6 +21,11 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 pub(crate) const DEFAULT_MODEL: &str = "opencode/deepseek-v4.1-flash-free";
+pub(crate) const DEFAULT_MAX_ROTATIONS_PER_HOUR: u32 = 30;
+
+fn default_max_rotations_per_hour() -> u32 {
+    DEFAULT_MAX_ROTATIONS_PER_HOUR
+}
 
 pub(crate) const CTL_TIMEOUT: Duration = Duration::from_secs(8);
 pub(crate) const CTL_LONG_TIMEOUT: Duration = Duration::from_secs(300);
@@ -64,6 +69,10 @@ pub(crate) struct Config {
     pub(crate) warp_port: u16,
     pub(crate) usque_config: String,
     pub(crate) usque_port: u16,
+    #[serde(default)]
+    pub(crate) auto_rotate: bool,
+    #[serde(default = "default_max_rotations_per_hour")]
+    pub(crate) max_rotations_per_hour: u32,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -82,6 +91,8 @@ impl Default for Config {
             warp_port: 40000,
             usque_config: default_usque_config_path().to_string_lossy().into_owned(),
             usque_port: 40000,
+            auto_rotate: false,
+            max_rotations_per_hour: DEFAULT_MAX_ROTATIONS_PER_HOUR,
         }
     }
 }
