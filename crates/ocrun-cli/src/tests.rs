@@ -637,6 +637,111 @@ fn managed_usque_reconnect_swaps_live_route_once_before_replacing_child() {
     drop(managed);
 }
 
+#[cfg(unix)]
+#[test]
+fn registered_usque_candidate_is_promoted_directly_without_respawn() {
+    let base = std::env::temp_dir().join(format!("ocusq-prom-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let target = base.join("usque-config.json");
+    let temp = base.join(".usque-rotation-temp.json");
+    let cooldown = base.join("rotation-cooldown.json");
+    fs::write(&target, r#"{"id":"old"}"#).unwrap();
+    fs::write(&temp, r#"{"id":"new"}"#).unwrap();
+    fs::write(&cooldown, "{}").unwrap();
+
+    // Live + managed: swaps gateway directly to the verified candidate PID/port and installs config.
+    let gateway = Gateway::start().unwrap();
+    let old_child = Command::new("sleep").arg("30").spawn().unwrap();
+    let candidate_child = Command::new("sleep").arg("30").spawn().unwrap();
+    let candidate_pid = candidate_child.id();
+    let managed = Mutex::new(Some(ManagedUsque {
+        child: old_child,
+        port: 41000,
+    }));
+    let candidate = ManagedUsque {
+        child: candidate_child,
+        port: 41007,
+    };
+
+    let promoted = promote_registered_usque_candidate(
+        &base,
+        &temp,
+        &target,
+        candidate,
+        Some(&gateway),
+        Some(&managed),
+    )
+    .unwrap();
+    assert_eq!(promoted, Some(41007));
+    assert_eq!(gateway.generation(), 1);
+    assert_eq!(
+        gateway.upstream_redacted().as_deref(),
+        Some("socks5h://127.0.0.1:41007")
+    );
+    let active = managed.lock().unwrap();
+    assert_eq!(active.as_ref().unwrap().port, 41007);
+    assert_eq!(active.as_ref().unwrap().child.id(), candidate_pid);
+    drop(active);
+    assert_eq!(fs::read_to_string(&target).unwrap(), r#"{"id":"new"}"#);
+    assert!(!temp.exists());
+    assert!(!cooldown.exists());
+    gateway.shutdown();
+    drop(managed);
+
+    // Poisoned lock must not overwrite target_config.
+    let temp_poison = base.join(".usque-rotation-poison.json");
+    fs::write(&temp_poison, r#"{"id":"should-not-install"}"#).unwrap();
+    let poisoned = Arc::new(Mutex::new(None));
+    let poisoned_clone = Arc::clone(&poisoned);
+    let _ = thread::spawn(move || {
+        let _guard = poisoned_clone.lock().unwrap();
+        panic!("poison lock");
+    })
+    .join();
+    let candidate = ManagedUsque {
+        child: Command::new("sleep").arg("30").spawn().unwrap(),
+        port: 41008,
+    };
+    let err = promote_registered_usque_candidate(
+        &base,
+        &temp_poison,
+        &target,
+        candidate,
+        None,
+        Some(&poisoned),
+    )
+    .unwrap_err();
+    assert!(err.contains("poisoned"));
+    assert_eq!(fs::read_to_string(&target).unwrap(), r#"{"id":"new"}"#);
+    assert!(temp_poison.exists());
+
+    // Offline (live = None, managed = None): installs config and drops candidate cleanly.
+    fs::write(&cooldown, "{}").unwrap();
+    let offline_child = Command::new("sleep").arg("30").spawn().unwrap();
+    let offline_candidate = ManagedUsque {
+        child: offline_child,
+        port: 41009,
+    };
+    let offline = promote_registered_usque_candidate(
+        &base,
+        &temp_poison,
+        &target,
+        offline_candidate,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(offline, None);
+    assert_eq!(
+        fs::read_to_string(&target).unwrap(),
+        r#"{"id":"should-not-install"}"#
+    );
+    assert!(!cooldown.exists());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
 #[test]
 fn usque_rotation_prefers_verified_reconnect_before_registration() {
     assert!(usque_reconnect_eligible(
@@ -1250,9 +1355,9 @@ fn auto_limit_cooldown_and_exponential_failure_backoff() {
     let t0 = Instant::now();
     assert!(policy.can_trigger(t0));
 
-    assert_eq!(policy.record_success(t0), Duration::from_secs(90));
-    assert!(!policy.can_trigger(t0 + Duration::from_secs(89)));
-    assert!(policy.can_trigger(t0 + Duration::from_secs(90)));
+    assert_eq!(policy.record_success(t0), Duration::from_secs(20));
+    assert!(!policy.can_trigger(t0 + Duration::from_secs(19)));
+    assert!(policy.can_trigger(t0 + Duration::from_secs(20)));
 
     let t1 = t0 + Duration::from_secs(100);
     assert_eq!(policy.record_failure(t1), Duration::from_secs(30));
@@ -1265,7 +1370,7 @@ fn auto_limit_cooldown_and_exponential_failure_backoff() {
     assert_eq!(policy.record_failure(t1), Duration::from_secs(600));
     assert_eq!(policy.consecutive_failures(), 6);
 
-    assert_eq!(policy.record_success(t1), Duration::from_secs(90));
+    assert_eq!(policy.record_success(t1), Duration::from_secs(20));
     assert_eq!(policy.consecutive_failures(), 0);
 }
 

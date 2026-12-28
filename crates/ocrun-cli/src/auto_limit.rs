@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 pub(crate) const AUTO_LIMIT_POLL_INTERVAL: Duration = Duration::from_secs(2);
 pub(crate) const AUTO_LIMIT_MAX_READ_BYTES: usize = 256 * 1024;
-pub(crate) const AUTO_LIMIT_SUCCESS_COOLDOWN: Duration = Duration::from_secs(90);
+pub(crate) const AUTO_LIMIT_SUCCESS_COOLDOWN: Duration = Duration::from_secs(20);
 const AUTO_LIMIT_BACKOFF_SECS: [u64; 5] = [30, 60, 120, 300, 600];
 const AUTO_LIMIT_MAX_PENDING_BYTES: usize = AUTO_LIMIT_MAX_READ_BYTES * 2;
 const AUTO_LIMIT_STATE_FILE: &str = "auto-rotate.json";

@@ -48,7 +48,9 @@ ocrun probe
 ocrun rotate
 ```
 
-`ocrun rotate --force` skips the healthy-exit short-circuit and requires a different, non-cooling IP bucket. `--force-backend BACKEND` can select a backend explicitly. `WireGuard` does not support in-place rotation.
+`ocrun rotate --force` skips the healthy-exit short-circuit, bypasses the rolling hourly rotation cap (still recording the attempt), and requires a different, non-cooling IP bucket. `--force-backend BACKEND` can select a backend explicitly. `WireGuard` does not support in-place rotation.
+
+Before promoting a rotated exit, all rotating backends run a double-trace exit stability check under a shared 15-second budget requiring consecutive traces to resolve to the same IP bucket (IPv4 `/32`, IPv6 `/64`). Mismatches are treated as transient candidate failures without quarantining the IP bucket in the ledger. Probes also classify content-policy and safety-filter rejections as `NonIpRefusal` so they are never misclassified as `QuotaLimited` or `IpBlocked`.
 
 Running `ocrun` without a subcommand starts OpenCode.
 
@@ -56,8 +58,10 @@ Running `ocrun` without a subcommand starts OpenCode.
 
 ```text
 ocrun run -- <opencode-arguments...>
+ocrun [--auto-rotate | --no-auto-rotate] run -- <opencode-arguments...>
 ocrun backend <warp|usque|proxy|tor|wireguard>
 ocrun routing <on|off>
+ocrun auto-rotate <on|off>
 ocrun proxy set <proxy-url-or-pool-file>
 ocrun tor [--port PORT] [--control-port PORT] [--password PASSWORD]
 ocrun wg <wireguard-config>
@@ -77,6 +81,8 @@ ocrun purge [--include-global]
 ```
 
 `ocrun proxy set` saves a proxy pool; credentials in configuration are kept private and redacted from status output. For a custom Usque config path, edit the `usqueConfig` value in `egress.json`; the default is `~/.local/share/ocrun/usque-config.json`. The session SOCKS listener binds only to loopback and uses an ephemeral port.
+
+Automatic quota-triggered rotation is opt-in (`autoRotate: false` by default). Persist it with `ocrun auto-rotate on|off` or override it for one session with `--auto-rotate` / `--no-auto-rotate`. When enabled with routing active, `ocrun` watches only its isolated `<OCRUN_HOME>/engine/data/opencode/log/opencode.log` (starting at EOF so historical entries are ignored) for explicit OpenCode v2 `level=ERROR`/`WARN` free-quota errors, coalesces bursts into a single rotation over `ctl.sock`, and skips generic 429s, 502s, `FreeTierError`, and content-policy refusals. After a rotation it discards stale lines written during rotation, applies a 20-second cooldown after success or exponential backoff (`30s`–`600s`) after failure, and sends best-effort macOS notifications via `osascript`. Rotations are capped by a persisted rolling hourly budget (`maxRotationsPerHour`, default `30`), shown as `X/30 in last hour` in `ocrun status`.
 
 Probe requests use the `probeModel` setting in `egress.json`, stored under `OCRUN_HOME` (by default `~/.local/share/ocrun/egress.json`). Use `ocrun probe --model MODEL` for a one-off override or `ocrun probe --set-model MODEL` to persist a new model identifier for probes and rotations. If OpenCode reports that the configured model is missing or retired, `ocrun` discovers the isolated free-model catalog and retries with an enabled free chat model, preferring reasoning- and tool-capable choices. The fallback model is reported to the caller. You can also edit the setting directly:
 

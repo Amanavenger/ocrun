@@ -340,55 +340,16 @@ pub(crate) fn rotate_usque(
             Usage::Works => {
                 ledger.mark_works(&bucket, now_ms());
                 ledger.save(&ledger_path)?;
-                let parent = target_config
-                    .parent()
-                    .ok_or("usque config path has no parent directory")?;
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("could not create usque config directory: {e}"))?;
-                set_private_dir(parent);
-                let previous_config = fs::read(&target_config)
-                    .map_err(|e| format!("could not preserve current usque config: {e}"))?;
-                let new_port = free_loopback_port()?;
-                fs::rename(&temp_config, &target_config).map_err(|e| {
-                    format!("could not atomically install rotated usque config: {e}")
-                })?;
-                set_private(&target_config);
-                let process = match start_usque(&target_config, new_port) {
-                    Ok(process) => process,
-                    Err(error) => {
-                        return match atomic_write(&target_config, previous_config) {
-                            Ok(()) => Err(error),
-                            Err(restore_error) => Err(format!(
-                                "{error}; restoring the previous usque config failed: {restore_error}"
-                            )),
-                        };
-                    }
-                };
-                let new_port = process.port;
-                let mut managed_guard = match managed
-                    .map(|owner| owner.lock().map_err(|_| "usque process lock is poisoned"))
-                    .transpose()
-                {
-                    Ok(guard) => guard,
-                    Err(error) => {
-                        drop(process);
-                        return match atomic_write(&target_config, previous_config) {
-                            Ok(()) => Err(error.to_owned()),
-                            Err(restore_error) => Err(format!(
-                                "{error}; restoring the previous usque config failed: {restore_error}"
-                            )),
-                        };
-                    }
-                };
-                if let Some(gateway) = live {
-                    gateway.set_upstream(usque_upstream(new_port));
-                    gateway.drain_old(1_000);
+                if let Some(new_port) = promote_registered_usque_candidate(
+                    base,
+                    &temp_config,
+                    &target_config,
+                    candidate,
+                    live.map(Arc::as_ref),
+                    managed.map(Arc::as_ref),
+                )? {
+                    config.usque_port = new_port;
                 }
-                if let Some(children) = managed_guard.as_mut() {
-                    **children = Some(process);
-                }
-                config.usque_port = new_port;
-                let _ = fs::remove_file(base.join("rotation-cooldown.json"));
                 return Ok(true);
             }
             Usage::QuotaLimited => ledger.mark_quota(&bucket, now_ms()),
@@ -411,6 +372,49 @@ pub(crate) fn rotate_usque(
 }
 
 pub(crate) struct TempFileCleanup(PathBuf);
+pub(crate) fn promote_registered_usque_candidate(
+    base: &Path,
+    temp_config: &Path,
+    target_config: &Path,
+    candidate: ManagedUsque,
+    live: Option<&Gateway>,
+    managed: Option<&Mutex<Option<ManagedUsque>>>,
+) -> Result<Option<u16>, String> {
+    if live.is_some() && managed.is_none() {
+        return Err("live usque rotation requires ownership of its managed process".into());
+    }
+    let parent = target_config
+        .parent()
+        .ok_or("usque config path has no parent directory")?;
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("could not create usque config directory: {e}"))?;
+    set_private_dir(parent);
+    // Lock before renaming so a poisoned lock cannot overwrite target_config.
+    let mut managed_guard = managed
+        .map(|owner| owner.lock().map_err(|_| "usque process lock is poisoned"))
+        .transpose()?;
+    fs::rename(temp_config, target_config)
+        .map_err(|e| format!("could not atomically install rotated usque config: {e}"))?;
+    set_private(target_config);
+    let promoted_port = match (live, managed_guard.as_mut()) {
+        (Some(gateway), Some(children)) => {
+            Some(swap_live_usque_route(gateway, children, candidate))
+        }
+        (None, Some(children)) => {
+            let port = candidate.port;
+            **children = Some(candidate);
+            Some(port)
+        }
+        (None, None) => {
+            drop(candidate);
+            None
+        }
+        (Some(_), None) => unreachable!("checked above"),
+    };
+    let _ = fs::remove_file(base.join("rotation-cooldown.json"));
+    Ok(promoted_port)
+}
+
 pub(crate) fn swap_live_usque_route(
     gateway: &Gateway,
     managed: &mut Option<ManagedUsque>,
