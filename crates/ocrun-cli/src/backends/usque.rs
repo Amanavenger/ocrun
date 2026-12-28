@@ -228,17 +228,15 @@ pub(crate) fn rotate_usque(
                             let mut trial = config.clone();
                             trial.usque_port = candidate.port;
                             let mut probe_error = None;
-                            let usage = match run_probe_with_upstream(
-                                base,
-                                &trial,
-                                Some(upstream.clone()),
-                            ) {
-                                Ok((usage, _)) => usage,
-                                Err(error) => {
-                                    probe_error = Some(error);
-                                    Usage::Unverified
-                                }
-                            };
+                            let usage =
+                                match run_probe_with_upstream(base, &trial, Some(upstream.clone()))
+                                {
+                                    Ok((usage, _)) => usage,
+                                    Err(error) => {
+                                        probe_error = Some(error);
+                                        Usage::Unverified
+                                    }
+                                };
                             if usage == Usage::NonIpRefusal {
                                 return Err("the provider refused free usage for a non-IP reason; usque rotation stopped".into());
                             }
@@ -253,9 +251,8 @@ pub(crate) fn rotate_usque(
                             }
                             ledger.save(&ledger_path)?;
                             if eligible {
-                                let mut children = owner
-                                    .lock()
-                                    .map_err(|_| "usque process lock is poisoned")?;
+                                let mut children =
+                                    owner.lock().map_err(|_| "usque process lock is poisoned")?;
                                 let new_port =
                                     swap_live_usque_route(gateway, &mut children, candidate);
                                 config.usque_port = new_port;

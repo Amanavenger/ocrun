@@ -912,8 +912,16 @@ fn double_trace_mismatch_fails_and_cools_candidate_without_bucket_quarantine() {
     cool_candidate_for_stability_error(&mut ledger, &key, now, &err);
     assert!(ledger.candidate_cooling(&key, now + 1_000));
     assert!(ledger.buckets.is_empty());
-    assert!(ledger.bucket_cooling_reason("203.0.113.1", now + 1_000).is_none());
-    assert!(ledger.bucket_cooling_reason("203.0.113.2", now + 1_000).is_none());
+    assert!(
+        ledger
+            .bucket_cooling_reason("203.0.113.1", now + 1_000)
+            .is_none()
+    );
+    assert!(
+        ledger
+            .bucket_cooling_reason("203.0.113.2", now + 1_000)
+            .is_none()
+    );
 
     let mut v6 = vec![("2001:db8:1:2::1", "on"), ("2001:db8:1:3::1", "on")].into_iter();
     let err = verify_stable_exit_with(Duration::from_secs(5), |_| {
@@ -1150,14 +1158,20 @@ fn quota_log_matcher_matches_real_v2_fixtures_and_rejects_false_positives() {
     let fp3 = r#"timestamp=2026-12-27T13:48:00.000Z level=ERROR run=eea50e21 message="request failed" cause="FreeTierError: free tier is not available in your region" role=server"#;
     let fp4 = r#"timestamp=2026-12-27T13:48:01.000Z level=ERROR run=eea50e21 message="request failed" cause="content_policy_violation: blocked by safety filter" role=server"#;
     let fp_bare_429 = r#"timestamp=2026-12-27T13:48:02.000Z level=ERROR message="upstream returned 429" http.span=429"#;
-    let fp_info_quota = r#"timestamp=2026-12-27T13:48:03.000Z level=INFO message="AI.Error.QuotaExceeded""#;
+    let fp_info_quota =
+        r#"timestamp=2026-12-27T13:48:03.000Z level=INFO message="AI.Error.QuotaExceeded""#;
     let fp_free_tier_with_quota = r#"timestamp=2026-12-27T13:48:04.000Z level=ERROR message="FreeTierError: Free usage limit reached (FreeUsageLimitError)" role=server"#;
 
-    for line in [fp1, fp2, fp3, fp4, fp_bare_429, fp_info_quota, fp_free_tier_with_quota] {
-        assert!(
-            !is_quota_limit_log_line(line),
-            "expected no match: {line}"
-        );
+    for line in [
+        fp1,
+        fp2,
+        fp3,
+        fp4,
+        fp_bare_429,
+        fp_info_quota,
+        fp_free_tier_with_quota,
+    ] {
+        assert!(!is_quota_limit_log_line(line), "expected no match: {line}");
     }
 }
 
@@ -1222,7 +1236,10 @@ fn log_cursor_skips_history_handles_creation_truncation_inode_change_and_partial
     fs::write(&log, "line1\nline2\nline3\n").unwrap();
     let mut capped = LogCursor::default();
     assert_eq!(capped.poll_with_limit(&log, 8), vec!["line1".to_owned()]);
-    assert_eq!(capped.poll_with_limit(&log, 20), vec!["line2".to_owned(), "line3".to_owned()]);
+    assert_eq!(
+        capped.poll_with_limit(&log, 20),
+        vec!["line2".to_owned(), "line3".to_owned()]
+    );
 
     let _ = fs::remove_dir_all(&base);
 }
@@ -1379,13 +1396,7 @@ fn auto_limit_watcher_coalesces_burst_and_exits_quickly_when_stopped() {
     // Let the watcher record the completed result and enter cooldown.
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
-        if runtime
-            .lock()
-            .unwrap()
-            .last_result
-            .as_deref()
-            == Some("rotated")
-        {
+        if runtime.lock().unwrap().last_result.as_deref() == Some("rotated") {
             break;
         }
         thread::sleep(Duration::from_millis(25));
@@ -1528,7 +1539,8 @@ fn auto_limit_normalizes_and_records_interrupted_rotating_state() {
     .unwrap();
 
     thread::sleep(Duration::from_millis(100));
-    let quota_line = r#"timestamp=2026-12-27T06:00:40.078Z level=ERROR message="AI.Error.QuotaExceeded""#;
+    let quota_line =
+        r#"timestamp=2026-12-27T06:00:40.078Z level=ERROR message="AI.Error.QuotaExceeded""#;
     fs::write(&log, format!("{quota_line}\n")).unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(4);

@@ -158,7 +158,10 @@ pub(crate) fn status_outputs(config: &Config, details: &StatusDetails<'_>) -> (V
             .last_result
             .as_deref()
             .unwrap_or("unknown");
-        text.push_str(&format!("auto-rotate last: {} ({result})\n", local_time(ts)));
+        text.push_str(&format!(
+            "auto-rotate last: {} ({result})\n",
+            local_time(ts)
+        ));
     }
     if let Some(error) = details.auto_rotate.last_error.as_deref() {
         text.push_str(&format!("auto-rotate error: {error}\n"));

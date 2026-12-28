@@ -84,7 +84,9 @@ pub(crate) fn is_quota_limit_log_line(raw: &str) -> bool {
     clean.contains("AI.Error.QuotaExceeded")
         || clean.contains("FreeUsageLimitError")
         || clean.contains("provider.free-limit")
-        || clean.to_ascii_lowercase().contains("free usage limit reached")
+        || clean
+            .to_ascii_lowercase()
+            .contains("free usage limit reached")
 }
 
 pub(crate) struct StopSignal {
@@ -370,10 +372,24 @@ fn run_watcher(
                     .as_str()
                     .unwrap_or("automatic rotation failed")
                     .to_owned();
-                record_watcher_failure(&base, &runtime, &mut policy, finished_instant, finished_ms, error);
+                record_watcher_failure(
+                    &base,
+                    &runtime,
+                    &mut policy,
+                    finished_instant,
+                    finished_ms,
+                    error,
+                );
             }
             Err(error) => {
-                record_watcher_failure(&base, &runtime, &mut policy, finished_instant, finished_ms, error);
+                record_watcher_failure(
+                    &base,
+                    &runtime,
+                    &mut policy,
+                    finished_instant,
+                    finished_ms,
+                    error,
+                );
             }
         }
     }
@@ -463,24 +479,26 @@ pub(crate) fn ctl_request_interruptible(
 fn notify_macos(title: &str, message: &str) {
     let title = title.to_owned();
     let message = message.to_owned();
-    let _ = thread::Builder::new().name("ocrun-notify".into()).spawn(move || {
-        let _ = Command::new("osascript")
-            .args([
-                "-e",
-                "on run argv",
-                "-e",
-                "display notification (item 2 of argv) with title (item 1 of argv)",
-                "-e",
-                "end run",
-                "--",
-                &title,
-                &message,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    });
+    let _ = thread::Builder::new()
+        .name("ocrun-notify".into())
+        .spawn(move || {
+            let _ = Command::new("osascript")
+                .args([
+                    "-e",
+                    "on run argv",
+                    "-e",
+                    "display notification (item 2 of argv) with title (item 1 of argv)",
+                    "-e",
+                    "end run",
+                    "--",
+                    &title,
+                    &message,
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        });
 }
 
 #[cfg(any(not(target_os = "macos"), test))]

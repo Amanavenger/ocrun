@@ -192,8 +192,7 @@ where
             "Cloudflare trace budget exhausted before stability check".into(),
         ));
     }
-    let (second_ip, second_warp) =
-        trace(second_remaining).map_err(StableExitError::TraceFailed)?;
+    let (second_ip, second_warp) = trace(second_remaining).map_err(StableExitError::TraceFailed)?;
     let second_bucket =
         bucket_key(&second_ip).ok_or_else(|| StableExitError::InvalidIp(second_ip.clone()))?;
 
