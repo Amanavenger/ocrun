@@ -223,7 +223,7 @@ impl Gateway {
         generation
     }
 
-    /// Clears the upstream so new connections are refused with 503. Old connections stay until
+    /// Routes new connections directly without an upstream proxy. Old connections stay until
     /// they go idle or the gateway is shut down.
     pub fn set_direct(&self) -> u64 {
         let generation = {

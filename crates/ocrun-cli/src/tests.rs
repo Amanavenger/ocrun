@@ -803,6 +803,91 @@ fn swap_live_route_does_not_select_an_unstarted_usque_port() {
     gateway.shutdown();
 }
 
+#[cfg(unix)]
+#[test]
+fn routing_off_hot_switches_live_usque_gateway_to_direct() {
+    let base = PathBuf::from("/tmp").join(format!("ocroff-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let gateway = Arc::new(Gateway::start().unwrap());
+    gateway.set_upstream(usque_upstream(41234));
+    assert_eq!(gateway.generation(), 1);
+    assert!(gateway.upstream_redacted().is_some());
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut config = Config {
+        backend: Backend::Usque,
+        routing: true,
+        usque_port: 41234,
+        ..Config::default()
+    };
+    let handle = start_control(
+        base.clone(),
+        base.join("ctl.sock"),
+        Arc::clone(&stop),
+        Some(Arc::clone(&gateway)),
+        config.clone(),
+        Arc::new(Mutex::new(None)),
+    )
+    .unwrap();
+
+    routing(&base, &mut config, RoutingMode::Off).unwrap();
+    assert!(!config.routing);
+    assert_eq!(gateway.generation(), 2);
+    assert!(gateway.upstream_redacted().is_none());
+
+    let status_resp = ctl_request(&base.join("ctl.sock"), json!({"method":"status"})).unwrap();
+    assert_eq!(status_resp["routing"], false);
+    assert_eq!(status_resp["generation"], 2);
+
+    stop.store(true, Ordering::Release);
+    let _ = std::os::unix::net::UnixStream::connect(base.join("ctl.sock"));
+    gateway.shutdown();
+    let _ = handle.join();
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn busy_gateway_status_reports_rotating_instead_of_inactive() {
+    let config = Config {
+        backend: Backend::Usque,
+        routing: true,
+        ..Config::default()
+    };
+    let auto_rotate = AutoLimitSnapshot {
+        enabled: true,
+        owner_pid: Some(std::process::id()),
+        last_result: Some("rotating".into()),
+        ..AutoLimitSnapshot::default()
+    };
+    let details = StatusDetails {
+        live: None,
+        gateway_busy: true,
+        trace: None,
+        trace_colo: None,
+        trace_v4: None,
+        trace_v6: None,
+        warp_service: "",
+        warp_tunnel: "unavailable",
+        warp_proxy_owner: None,
+        usque_binary: "/usr/local/bin/usque",
+        usque_config_exists: true,
+        tor_owner: None,
+        cooldown: None,
+        ledger_buckets: 0,
+        ledger_candidates: 0,
+        rotations_last_hour: 1,
+        max_rotations_per_hour: 30,
+        auto_rotate: &auto_rotate,
+    };
+    let (data, text) = status_outputs(&config, &details);
+    assert!(text.contains("gateway: busy (rotating)"), "{text}");
+    assert!(!text.contains("gateway: inactive"), "{text}");
+    assert_eq!(data["gateway"]["busy"], true);
+    assert_eq!(data["gateway"]["state"], "rotating");
+    assert!(data["trace"].is_null());
+}
+
 #[test]
 fn macos_comm_paths_match_only_isolated_engine_basenames() {
     let comm = ["/Users", "example", ".opencode", "bin", "opencode"].join("/");
@@ -824,6 +909,7 @@ fn status_outputs_redact_credentials() {
     let auto_rotate = AutoLimitSnapshot::default();
     let details = StatusDetails {
         live: None,
+        gateway_busy: false,
         trace: None,
         trace_colo: None,
         trace_v4: None,
@@ -877,6 +963,7 @@ fn usque_status_shows_binary_config_warp_and_cooldown_without_warp_cli_fields() 
     };
     let details = StatusDetails {
         live: None,
+        gateway_busy: false,
         trace: Some(&trace_pair),
         trace_colo: Some("DEL"),
         trace_v4: Some(&trace_v4),

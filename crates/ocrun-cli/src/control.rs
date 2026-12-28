@@ -145,6 +145,7 @@ pub(crate) fn start_control_with_listener(
             if reader.read_line(&mut line).is_ok() {
                 let request: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
                 let method = request["method"].as_str().unwrap_or("");
+                let previous_routing = live_config.routing;
                 if let Some(route) = request.get("config") {
                     if let Some(routing) = route["routing"].as_bool() { live_config.routing = routing; }
                     if let Some(backend) = route["backend"].as_str() {
@@ -169,8 +170,26 @@ pub(crate) fn start_control_with_listener(
                     },
                     "swap" | "swap_direct" => match gateway.as_ref() {
                         Some(g) if method == "swap_direct" || request["upstream"].as_str() == Some("direct") || request["upstream"].is_null() => json!({"ok":true,"generation":g.set_direct()}),
-                        Some(g) => match request["upstream"].as_str().ok_or_else(|| "upstream is missing".to_owned()).and_then(ProxySpec::parse) { Ok(spec) => json!({"ok":true,"generation":g.set_upstream(spec)}), Err(e) => json!({"ok":false,"error":e}) },
-                        None => json!({"ok":false,"error":"gateway is not active"}),
+                        Some(g) if request["upstream"].as_str() == Some("managed") && live_config.backend == Backend::Usque => {
+                            match apply_managed_usque_swap(&mut live_config, g, &managed_usque) {
+                                Ok(generation) => json!({"ok":true,"generation":generation}),
+                                Err(error) => {
+                                    live_config.routing = previous_routing;
+                                    json!({"ok":false,"error":error})
+                                }
+                            }
+                        }
+                        Some(g) => match request["upstream"].as_str().ok_or_else(|| "upstream is missing".to_owned()).and_then(ProxySpec::parse) {
+                            Ok(spec) => json!({"ok":true,"generation":g.set_upstream(spec)}),
+                            Err(e) => {
+                                live_config.routing = previous_routing;
+                                json!({"ok":false,"error":e})
+                            }
+                        },
+                        None => {
+                            live_config.routing = previous_routing;
+                            json!({"ok":false,"error":"gateway is not active"})
+                        }
                     },
                     "probe" => {
                         let mut probe_config = live_config.clone();
@@ -442,13 +461,54 @@ pub(crate) fn rotate_with_force(
     Ok(())
 }
 
+fn apply_managed_usque_swap(
+    live_config: &mut Config,
+    gateway: &Arc<Gateway>,
+    managed_usque: &Arc<Mutex<Option<ManagedUsque>>>,
+) -> Result<u64, String> {
+    let mut guard = managed_usque
+        .lock()
+        .map_err(|_| "usque process lock is poisoned".to_owned())?;
+    let reuse_port = guard.as_mut().and_then(|proc| {
+        let alive = matches!(proc.child.try_wait(), Ok(None));
+        let ready = alive && usque_socks_ready(SocketAddr::from((Ipv4Addr::LOCALHOST, proc.port)));
+        ready.then_some(proc.port)
+    });
+    let port = match reuse_port {
+        Some(port) => port,
+        None => {
+            let started = start_usque(&usque_config_path(live_config), free_loopback_port()?)?;
+            let port = started.port;
+            *guard = Some(started);
+            port
+        }
+    };
+    live_config.usque_port = port;
+    live_config.routing = true;
+    Ok(gateway.set_upstream(usque_upstream(port)))
+}
+
 pub(crate) fn swap_live_route(
     base: &Path,
     config: &Config,
     live: Option<&Arc<Gateway>>,
 ) -> Result<(), String> {
-    if config.backend == Backend::Usque {
-        return Ok(());
+    if config.backend == Backend::Usque && config.routing {
+        if live.is_some() {
+            // Never pick an unstarted usque port when called with only a Gateway handle.
+            return Ok(());
+        }
+        let socket = base.join("ctl.sock");
+        if !socket.exists() {
+            return Ok(());
+        }
+        let route_config = json!({
+            "backend": config.backend.to_string(),
+            "routing": true,
+            "proxyActive": config.proxy_active,
+        });
+        let request = json!({"method":"swap","upstream":"managed","config":route_config});
+        return send_live_route_swap(&socket, request);
     }
     let upstream = if config.routing {
         proxy_for(config)?
@@ -476,15 +536,20 @@ pub(crate) fn swap_live_route(
         Some(spec) => json!({"method":"swap","upstream":spec.url(),"config":route_config}),
         None => json!({"method":"swap_direct","config":route_config}),
     };
-    match ctl_request(&socket, request) {
+    send_live_route_swap(&socket, request)
+}
+
+fn send_live_route_swap(socket: &Path, request: Value) -> Result<(), String> {
+    match ctl_request_classified(socket, request, CTL_TIMEOUT) {
         Ok(response) if response["ok"].as_bool() == Some(true) => Ok(()),
         Ok(response) => Err(response["error"]
             .as_str()
             .unwrap_or("live gateway refused route swap")
             .to_owned()),
-        Err(_) => {
+        Err((CtlErrorKind::Unavailable, _)) => {
             let _ = fs::remove_file(socket);
             Ok(())
         }
+        Err((_, error)) => Err(error),
     }
 }

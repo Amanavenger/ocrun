@@ -22,6 +22,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 pub(crate) struct StatusDetails<'a> {
     pub(crate) live: Option<&'a Value>,
+    pub(crate) gateway_busy: bool,
     pub(crate) trace: Option<&'a (String, String)>,
     pub(crate) trace_colo: Option<&'a str>,
     pub(crate) trace_v4: Option<&'a TraceInfo>,
@@ -45,7 +46,13 @@ pub(crate) fn status_outputs(config: &Config, details: &StatusDetails<'_>) -> (V
         "backend": config.backend.to_string(),
         "routing": config.routing,
         "activeProxy": if config.backend == Backend::Proxy { ProxySpec::parse(&config.proxy_active).ok().map(|spec| spec.redacted()) } else { None },
-        "gateway": details.live,
+        "gateway": details.live.cloned().unwrap_or_else(|| {
+            if details.gateway_busy {
+                json!({"busy": true, "state": "rotating"})
+            } else {
+                Value::Null
+            }
+        }),
         "trace": details.trace.map(|(ip, warp)| {
             let mut obj = json!({"ip":ip,"warp":warp});
             if let Some(colo) = details.trace_colo {
@@ -108,6 +115,8 @@ pub(crate) fn status_outputs(config: &Config, details: &StatusDetails<'_>) -> (V
             "gateway: port={port} generation={} connections={} old={}\n",
             live["generation"], live["connections"], live["oldConnections"]
         ));
+    } else if details.gateway_busy {
+        text.push_str("gateway: busy (rotating)\n");
     } else {
         text.push_str("gateway: inactive\n");
     }
@@ -224,8 +233,13 @@ pub(crate) fn status(base: &Path, config: &Config, as_json: bool) -> Result<(), 
         Ok(value) => (Some(value), None),
         Err((kind, _)) => (None, Some(kind)),
     };
+    let gateway_busy = matches!(ctl_err_kind, Some(CtlErrorKind::Busy));
     let live_proxy = live_gateway_proxy(live.as_ref());
-    let (trace_info, trace_v4, trace_v6) = trace_status_info(config, live_proxy);
+    let (trace_info, trace_v4, trace_v6) = if gateway_busy {
+        (None, None, None)
+    } else {
+        trace_status_info(config, live_proxy)
+    };
     let trace = trace_info
         .as_ref()
         .map(|info| (info.ip.clone(), info.warp.clone()));
@@ -287,6 +301,7 @@ pub(crate) fn status(base: &Path, config: &Config, as_json: bool) -> Result<(), 
         .unwrap_or("unavailable");
     let details = StatusDetails {
         live: live.as_ref(),
+        gateway_busy,
         trace: trace.as_ref(),
         trace_colo,
         trace_v4: trace_v4.as_ref(),
