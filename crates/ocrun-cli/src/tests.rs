@@ -614,11 +614,12 @@ fn usque_live_upstream_swap_increments_gateway_generation() {
 fn managed_usque_reconnect_swaps_live_route_once_before_replacing_child() {
     let gateway = Gateway::start().unwrap();
     let old_child = Command::new("sleep").arg("30").spawn().unwrap();
+    let old_pid = old_child.id();
     let candidate_child = Command::new("sleep").arg("30").spawn().unwrap();
-    let mut managed = Some(ManagedUsque {
+    let mut managed = ManagedUsqueState::new(Some(ManagedUsque {
         child: old_child,
         port: 41000,
-    });
+    }));
     let candidate = ManagedUsque {
         child: candidate_child,
         port: 41002,
@@ -631,10 +632,15 @@ fn managed_usque_reconnect_swaps_live_route_once_before_replacing_child() {
         gateway.upstream_redacted().as_deref(),
         Some("socks5h://127.0.0.1:41002")
     );
-    assert_eq!(managed.as_ref().unwrap().port, 41002);
+    assert_eq!(managed.active.as_ref().unwrap().port, 41002);
+    assert_eq!(managed.retired.len(), 1);
+    assert_eq!(managed.retired[0].process.port, 41000);
+    assert!(managed.retired[0].process.is_alive());
+    assert!(is_process_alive(old_pid));
 
     gateway.shutdown();
     drop(managed);
+    assert!(!is_process_alive(old_pid));
 }
 
 #[cfg(unix)]
@@ -655,10 +661,10 @@ fn registered_usque_candidate_is_promoted_directly_without_respawn() {
     let old_child = Command::new("sleep").arg("30").spawn().unwrap();
     let candidate_child = Command::new("sleep").arg("30").spawn().unwrap();
     let candidate_pid = candidate_child.id();
-    let managed = Mutex::new(Some(ManagedUsque {
+    let managed = Mutex::new(ManagedUsqueState::new(Some(ManagedUsque {
         child: old_child,
         port: 41000,
-    }));
+    })));
     let candidate = ManagedUsque {
         child: candidate_child,
         port: 41007,
@@ -680,8 +686,9 @@ fn registered_usque_candidate_is_promoted_directly_without_respawn() {
         Some("socks5h://127.0.0.1:41007")
     );
     let active = managed.lock().unwrap();
-    assert_eq!(active.as_ref().unwrap().port, 41007);
-    assert_eq!(active.as_ref().unwrap().child.id(), candidate_pid);
+    assert_eq!(active.active.as_ref().unwrap().port, 41007);
+    assert_eq!(active.active.as_ref().unwrap().child.id(), candidate_pid);
+    assert_eq!(active.retired.len(), 1);
     drop(active);
     assert_eq!(fs::read_to_string(&target).unwrap(), r#"{"id":"new"}"#);
     assert!(!temp.exists());
@@ -692,7 +699,7 @@ fn registered_usque_candidate_is_promoted_directly_without_respawn() {
     // Poisoned lock must not overwrite target_config.
     let temp_poison = base.join(".usque-rotation-poison.json");
     fs::write(&temp_poison, r#"{"id":"should-not-install"}"#).unwrap();
-    let poisoned = Arc::new(Mutex::new(None));
+    let poisoned = Arc::new(Mutex::new(ManagedUsqueState::default()));
     let poisoned_clone = Arc::clone(&poisoned);
     let _ = thread::spawn(move || {
         let _guard = poisoned_clone.lock().unwrap();
@@ -827,7 +834,7 @@ fn routing_off_hot_switches_live_usque_gateway_to_direct() {
         Arc::clone(&stop),
         Some(Arc::clone(&gateway)),
         config.clone(),
-        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(ManagedUsqueState::default())),
     )
     .unwrap();
 
@@ -1257,7 +1264,7 @@ fn ctl_swap_advances_route_without_dropping_an_active_connection() {
         Arc::clone(&stop),
         Some(Arc::clone(&gateway)),
         Config::default(),
-        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(ManagedUsqueState::default())),
     )
     .unwrap();
     let mut client = TcpStream::connect(gateway.local_addr()).unwrap();
@@ -1956,4 +1963,266 @@ fn parse_trace_info_extracts_colo_and_stable_exit_preserves_it() {
             .unwrap();
     assert_eq!(stable.colo.as_deref(), Some("DEL"));
     assert_eq!(stable.bucket, "2a09:bac5:40e6:a82::/64");
+}
+
+#[cfg(unix)]
+#[test]
+fn retired_usque_grace_retention_early_reap_and_shutdown_cleanup() {
+    let t0 = Instant::now();
+    let grace = Duration::from_secs(30);
+    let min_grace = Duration::from_secs(2);
+
+    let live_old = Command::new("sleep").arg("30").spawn().unwrap();
+    let live_old_pid = live_old.id();
+    let mut state = ManagedUsqueState::default();
+    state.retire(
+        ManagedUsque {
+            child: live_old,
+            port: 42001,
+        },
+        t0,
+    );
+
+    // Entry retired after sample_time is retained.
+    assert!(
+        take_expired_retired_usque(
+            &mut state,
+            0,
+            t0 - Duration::from_millis(10),
+            grace,
+            min_grace
+        )
+        .is_empty()
+    );
+    // Retained before min_grace even with zero old connections.
+    assert!(
+        take_expired_retired_usque(&mut state, 0, t0 + Duration::from_secs(1), grace, min_grace)
+            .is_empty()
+    );
+    // Retained after min_grace while old connections remain active.
+    assert!(
+        take_expired_retired_usque(
+            &mut state,
+            1,
+            t0 + Duration::from_secs(10),
+            grace,
+            min_grace
+        )
+        .is_empty()
+    );
+    assert!(is_process_alive(live_old_pid));
+
+    // Reaped early once min_grace passes and zero old connections remain.
+    let reaped =
+        take_expired_retired_usque(&mut state, 0, t0 + Duration::from_secs(2), grace, min_grace);
+    assert_eq!(reaped.len(), 1);
+    drop(reaped);
+    assert!(!is_process_alive(live_old_pid));
+
+    // Forced reap after full grace even if old_connections > 0.
+    let sticky = Command::new("sleep").arg("30").spawn().unwrap();
+    let sticky_pid = sticky.id();
+    state.retire(
+        ManagedUsque {
+            child: sticky,
+            port: 42002,
+        },
+        t0,
+    );
+    let reaped = take_expired_retired_usque(&mut state, 3, t0 + grace, grace, min_grace);
+    assert_eq!(reaped.len(), 1);
+    drop(reaped);
+    assert!(!is_process_alive(sticky_pid));
+
+    // Shutdown immediately kills and reaps both active and retired processes.
+    let active = Command::new("sleep").arg("30").spawn().unwrap();
+    let active_pid = active.id();
+    let retired = Command::new("sleep").arg("30").spawn().unwrap();
+    let retired_pid = retired.id();
+    let mut shutdown_state = ManagedUsqueState::new(Some(ManagedUsque {
+        child: active,
+        port: 42003,
+    }));
+    shutdown_state.retire(
+        ManagedUsque {
+            child: retired,
+            port: 42004,
+        },
+        t0,
+    );
+    let shared = Arc::new(Mutex::new(shutdown_state));
+    let gateway = Arc::new(Gateway::start().unwrap());
+    let reaper = spawn_retired_usque_reaper(Arc::clone(&gateway), Arc::clone(&shared)).unwrap();
+    assert!(is_process_alive(active_pid));
+    assert!(is_process_alive(retired_pid));
+    gateway.shutdown();
+    reaper.stop_and_join();
+    shutdown_managed_usque(&shared);
+    assert!(shared.lock().unwrap().active.is_none());
+    assert!(shared.lock().unwrap().retired.is_empty());
+    assert!(!is_process_alive(active_pid));
+    assert!(!is_process_alive(retired_pid));
+}
+
+#[cfg(unix)]
+#[test]
+fn auto_limit_restores_persisted_cooldown_and_backoff_across_restarts() {
+    let t0 = Instant::now();
+    let epoch = now_ms();
+
+    // Active cooldown is honored and consecutive_failures continues escalating.
+    let active_snap = AutoLimitSnapshot {
+        enabled: true,
+        cooldown_until_ms: Some(epoch + 45_000),
+        consecutive_failures: 2,
+        ..AutoLimitSnapshot::default()
+    };
+    let mut active = CooldownPolicy::from_snapshot(&active_snap, t0, epoch);
+    assert!(!active.can_trigger(t0));
+    assert!(!active.can_trigger(t0 + Duration::from_secs(44)));
+    assert!(active.can_trigger(t0 + Duration::from_secs(45)));
+    assert_eq!(active.consecutive_failures(), 2);
+    assert_eq!(active.record_failure(t0), Duration::from_secs(120));
+    assert_eq!(active.consecutive_failures(), 3);
+
+    // Huge corrupt future cooldown is clamped to max backoff (600s).
+    let clamped_snap = AutoLimitSnapshot {
+        cooldown_until_ms: Some(i64::MAX),
+        consecutive_failures: 5,
+        ..AutoLimitSnapshot::default()
+    };
+    let clamped = CooldownPolicy::from_snapshot(&clamped_snap, t0, epoch);
+    assert!(!clamped.can_trigger(t0 + Duration::from_secs(599)));
+    assert!(clamped.can_trigger(t0 + Duration::from_secs(600)));
+
+    // Expired cooldown clears next_allowed while keeping failure count.
+    let expired_snap = AutoLimitSnapshot {
+        cooldown_until_ms: Some(epoch - 10_000),
+        consecutive_failures: 2,
+        ..AutoLimitSnapshot::default()
+    };
+    let mut expired = CooldownPolicy::from_snapshot(&expired_snap, t0, epoch);
+    assert!(expired.can_trigger(t0));
+    assert_eq!(expired.record_failure(t0), Duration::from_secs(120));
+
+    // Corrupt auto-rotate.json falls back cleanly to default policy.
+    let base = PathBuf::from("/tmp").join(format!("occd-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let log_dir = engine_dir(&base, "data").join("opencode/log");
+    fs::create_dir_all(&log_dir).unwrap();
+    fs::write(auto_limit_state_path(&base), "{not json").unwrap();
+    let corrupt = CooldownPolicy::from_snapshot(&load_auto_limit_state(&base), t0, epoch);
+    assert!(corrupt.can_trigger(t0));
+    assert_eq!(corrupt.consecutive_failures(), 0);
+
+    // Watcher honors persisted active cooldown on startup without sending rotate.
+    use std::os::unix::net::UnixListener;
+    let socket = base.join("ctl.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let rotate_calls = Arc::new(AtomicU64::new(0));
+    let rotate_calls_srv = Arc::clone(&rotate_calls);
+    let stop_srv = Arc::new(AtomicBool::new(false));
+    let stop_srv_flag = Arc::clone(&stop_srv);
+    let server = thread::spawn(move || {
+        while !stop_srv_flag.load(Ordering::Acquire) {
+            let Ok((stream, _)) = listener.accept() else {
+                break;
+            };
+            if stop_srv_flag.load(Ordering::Acquire) {
+                break;
+            }
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_ok() {
+                let req: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+                if req["method"] == "rotate" {
+                    rotate_calls_srv.fetch_add(1, Ordering::AcqRel);
+                    let _ = writeln!(reader.get_mut(), "{}", json!({"ok":true,"rotated":true}));
+                } else {
+                    let _ = writeln!(
+                        reader.get_mut(),
+                        "{}",
+                        json!({"ok":true,"backend":"usque","routing":true,"port":45678})
+                    );
+                }
+            }
+        }
+    });
+
+    let persisted = AutoLimitSnapshot {
+        enabled: true,
+        cooldown_until_ms: Some(now_ms() + 60_000),
+        consecutive_failures: 1,
+        ..AutoLimitSnapshot::default()
+    };
+    fs::write(
+        auto_limit_state_path(&base),
+        serde_json::to_vec(&persisted).unwrap(),
+    )
+    .unwrap();
+    let log = isolated_log_path(&base);
+    fs::write(&log, "").unwrap();
+    let stop = Arc::new(StopSignal::new());
+    let runtime = Arc::new(Mutex::new(persisted));
+    let handle = spawn_auto_limit_watcher(
+        base.clone(),
+        socket.clone(),
+        Arc::clone(&stop),
+        Arc::clone(&runtime),
+    )
+    .unwrap();
+
+    fs::write(
+        &log,
+        "timestamp=2026-12-27T06:00:40.078Z level=ERROR message=\"AI.Error.QuotaExceeded\"\n",
+    )
+    .unwrap();
+    thread::sleep(Duration::from_millis(2400));
+    stop.stop();
+    handle.join().unwrap();
+    stop_srv.store(true, Ordering::Release);
+    let _ = std::os::unix::net::UnixStream::connect(&socket);
+    server.join().unwrap();
+
+    assert_eq!(rotate_calls.load(Ordering::Acquire), 0);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn status_outputs_reports_exited_live_usque_process() {
+    let config = Config {
+        backend: Backend::Usque,
+        routing: true,
+        ..Config::default()
+    };
+    let live = json!({
+        "ok": true,
+        "port": 43210,
+        "generation": 1,
+        "connections": 0,
+        "oldConnections": 0,
+        "usqueAlive": false
+    });
+    let details = StatusDetails {
+        live: Some(&live),
+        gateway_busy: false,
+        trace: None,
+        trace_colo: None,
+        trace_v4: None,
+        trace_v6: None,
+        warp_service: "",
+        warp_tunnel: "unavailable",
+        warp_proxy_owner: None,
+        usque_binary: "/usr/local/bin/usque",
+        usque_config_exists: true,
+        tor_owner: None,
+        cooldown: None,
+        ledger_buckets: 0,
+        ledger_candidates: 0,
+        rotations_last_hour: 0,
+        max_rotations_per_hour: 30,
+        auto_rotate: &AutoLimitSnapshot::default(),
+    };
+    let (_, text) = status_outputs(&config, &details);
+    assert!(text.contains("usque process: exited (will restart on next swap/rotate)"));
 }

@@ -43,7 +43,7 @@ pub(crate) fn rotate_impl(
     force: Option<Backend>,
     force_rotation: bool,
     live: Option<&Arc<Gateway>>,
-    managed_usque: Option<&Arc<Mutex<Option<ManagedUsque>>>>,
+    managed_usque: Option<&Arc<Mutex<ManagedUsqueState>>>,
 ) -> Result<RotationOutcome, String> {
     if let Some(backend) = force {
         config.backend = backend;

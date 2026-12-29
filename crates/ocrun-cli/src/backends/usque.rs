@@ -50,9 +50,18 @@ pub(crate) fn resolve_usque() -> Result<PathBuf, String> {
     Err("usque was not found; set OCRUN_USQUE_BIN or add usque to PATH".into())
 }
 
+pub(crate) const RETIRED_USQUE_GRACE: Duration = Duration::from_secs(30);
+pub(crate) const RETIRED_USQUE_MIN_GRACE: Duration = Duration::from_secs(2);
+const RETIRED_USQUE_REAP_INTERVAL: Duration = Duration::from_millis(500);
+
 pub(crate) struct ManagedUsque {
     pub(crate) child: Child,
     pub(crate) port: u16,
+}
+impl ManagedUsque {
+    pub(crate) fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
 }
 impl Drop for ManagedUsque {
     fn drop(&mut self) {
@@ -60,6 +69,169 @@ impl Drop for ManagedUsque {
             let _ = self.child.kill();
         }
         let _ = self.child.wait();
+    }
+}
+
+pub(crate) struct RetiredUsque {
+    pub(crate) process: ManagedUsque,
+    pub(crate) retired_at: Instant,
+}
+
+#[derive(Default)]
+pub(crate) struct ManagedUsqueState {
+    pub(crate) active: Option<ManagedUsque>,
+    pub(crate) retired: Vec<RetiredUsque>,
+}
+
+impl ManagedUsqueState {
+    pub(crate) fn new(active: Option<ManagedUsque>) -> Self {
+        Self {
+            active,
+            retired: Vec::new(),
+        }
+    }
+
+    pub(crate) fn retire(&mut self, mut process: ManagedUsque, retired_at: Instant) {
+        if process.is_alive() {
+            self.retired.push(RetiredUsque {
+                process,
+                retired_at,
+            });
+        } else {
+            drop(process);
+        }
+    }
+
+    pub(crate) fn drain_all(&mut self) -> Vec<ManagedUsque> {
+        let mut processes = Vec::new();
+        if let Some(active) = self.active.take() {
+            processes.push(active);
+        }
+        for entry in self.retired.drain(..) {
+            processes.push(entry.process);
+        }
+        processes
+    }
+}
+
+impl Drop for ManagedUsqueState {
+    fn drop(&mut self) {
+        let _ = self.drain_all();
+    }
+}
+
+/// Removes retired `usque` processes that have exited, exceeded `grace`, or waited at least
+/// `min_grace` with zero active connections on old gateway generations. Returns them so callers
+/// drop (kill + reap) them outside any mutex lock.
+pub(crate) fn take_expired_retired_usque(
+    state: &mut ManagedUsqueState,
+    old_connections: usize,
+    sample_time: Instant,
+    grace: Duration,
+    min_grace: Duration,
+) -> Vec<ManagedUsque> {
+    let mut keep = Vec::with_capacity(state.retired.len());
+    let mut expired = Vec::new();
+    for mut entry in state.retired.drain(..) {
+        if entry.retired_at > sample_time {
+            keep.push(entry);
+            continue;
+        }
+        let elapsed = sample_time.saturating_duration_since(entry.retired_at);
+        let dead = !entry.process.is_alive();
+        let early_reap = elapsed >= min_grace && old_connections == 0;
+        if dead || elapsed >= grace || early_reap {
+            expired.push(entry.process);
+        } else {
+            keep.push(entry);
+        }
+    }
+    state.retired = keep;
+    expired
+}
+
+pub(crate) struct RetiredUsqueReaper {
+    stop: Arc<StopSignal>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl RetiredUsqueReaper {
+    pub(crate) fn stop_and_join(mut self) {
+        self.stop_inner();
+    }
+
+    fn stop_inner(&mut self) {
+        self.stop.stop();
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+impl Drop for RetiredUsqueReaper {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}
+
+pub(crate) fn spawn_retired_usque_reaper(
+    gateway: Arc<Gateway>,
+    managed_usque: Arc<Mutex<ManagedUsqueState>>,
+) -> Result<RetiredUsqueReaper, String> {
+    let stop = Arc::new(StopSignal::new());
+    let worker_stop = Arc::clone(&stop);
+    let join = thread::Builder::new()
+        .name("ocrun-usque-reaper".into())
+        .spawn(move || {
+            while !worker_stop.wait_timeout(RETIRED_USQUE_REAP_INTERVAL) {
+                let has_retired = managed_usque
+                    .lock()
+                    .map(|guard| !guard.retired.is_empty())
+                    .unwrap_or(false);
+                if !has_retired {
+                    continue;
+                }
+                let sample_time = Instant::now();
+                let (old_connections, min_grace) = if gateway.is_running() {
+                    (gateway.old_connection_count(), RETIRED_USQUE_MIN_GRACE)
+                } else {
+                    (0, Duration::ZERO)
+                };
+                let expired = managed_usque
+                    .lock()
+                    .map(|mut guard| {
+                        take_expired_retired_usque(
+                            &mut guard,
+                            old_connections,
+                            sample_time,
+                            RETIRED_USQUE_GRACE,
+                            min_grace,
+                        )
+                    })
+                    .unwrap_or_default();
+                drop(expired);
+            }
+        })
+        .map_err(|e| format!("could not start retired usque reaper: {e}"))?;
+    Ok(RetiredUsqueReaper {
+        stop,
+        join: Some(join),
+    })
+}
+
+pub(crate) fn shutdown_managed_usque(managed_usque: &Arc<Mutex<ManagedUsqueState>>) {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        if let Ok(mut guard) = managed_usque.try_lock() {
+            let processes = guard.drain_all();
+            drop(guard);
+            drop(processes);
+            return;
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
     }
 }
 pub(crate) fn free_loopback_port() -> Result<u16, String> {
@@ -298,7 +470,7 @@ pub(crate) fn rotate_usque(
     config: &mut Config,
     force_rotation: bool,
     live: Option<&Arc<Gateway>>,
-    managed: Option<&Arc<Mutex<Option<ManagedUsque>>>>,
+    managed: Option<&Arc<Mutex<ManagedUsqueState>>>,
 ) -> Result<bool, String> {
     if live.is_some() && managed.is_none() {
         return Err("live usque rotation requires ownership of its managed process".into());
@@ -551,7 +723,7 @@ pub(crate) fn promote_registered_usque_candidate(
     target_config: &Path,
     candidate: ManagedUsque,
     live: Option<&Gateway>,
-    managed: Option<&Mutex<Option<ManagedUsque>>>,
+    managed: Option<&Mutex<ManagedUsqueState>>,
 ) -> Result<Option<u16>, String> {
     if live.is_some() && managed.is_none() {
         return Err("live usque rotation requires ownership of its managed process".into());
@@ -575,7 +747,7 @@ pub(crate) fn promote_registered_usque_candidate(
         }
         (None, Some(children)) => {
             let port = candidate.port;
-            **children = Some(candidate);
+            children.active = Some(candidate);
             Some(port)
         }
         (None, None) => {
@@ -590,13 +762,15 @@ pub(crate) fn promote_registered_usque_candidate(
 
 pub(crate) fn swap_live_usque_route(
     gateway: &Gateway,
-    managed: &mut Option<ManagedUsque>,
+    managed: &mut ManagedUsqueState,
     candidate: ManagedUsque,
 ) -> u16 {
     let port = candidate.port;
     gateway.set_upstream(usque_upstream(port));
     gateway.drain_old(1_000);
-    *managed = Some(candidate);
+    if let Some(previous) = managed.active.replace(candidate) {
+        managed.retire(previous, Instant::now());
+    }
     port
 }
 

@@ -456,11 +456,12 @@ pub(crate) fn run(base: &Path, config: &Config, direct: bool, args: RunArgs) -> 
     } else {
         None
     };
-    let managed_usque = Arc::new(Mutex::new(usque_process));
+    let managed_usque = Arc::new(Mutex::new(ManagedUsqueState::new(usque_process)));
     let mut gateway_config = config.clone();
     if let Some(process) = managed_usque
         .lock()
         .map_err(|_| "usque process lock is poisoned")?
+        .active
         .as_ref()
     {
         gateway_config.usque_port = process.port;
@@ -501,6 +502,14 @@ pub(crate) fn run(base: &Path, config: &Config, direct: bool, args: RunArgs) -> 
             gateway_config.clone(),
             Arc::clone(&managed_usque),
         )?)
+    } else {
+        None
+    };
+    let retired_usque_reaper = if !direct {
+        gateway
+            .as_ref()
+            .map(|g| spawn_retired_usque_reaper(Arc::clone(g), Arc::clone(&managed_usque)))
+            .transpose()?
     } else {
         None
     };
@@ -556,9 +565,10 @@ pub(crate) fn run(base: &Path, config: &Config, direct: bool, args: RunArgs) -> 
             });
         let _ = rx.recv_timeout(Duration::from_secs(3));
     }
-    if let Ok(mut guard) = managed_usque.try_lock() {
-        guard.take();
+    if let Some(reaper) = retired_usque_reaper {
+        reaper.stop_and_join();
     }
+    shutdown_managed_usque(&managed_usque);
     drop(signal_forwarding);
     let status = status?;
     if !status.success() {

@@ -173,6 +173,29 @@ pub(crate) struct CooldownPolicy {
 }
 
 impl CooldownPolicy {
+    /// Restores persisted backoff state from `auto-rotate.json`. Expired cooldowns are cleared
+    /// cleanly and future cooldowns are clamped to the maximum failure backoff window so corrupt
+    /// timestamps cannot lock out rotation indefinitely.
+    pub(crate) fn from_snapshot(
+        snapshot: &AutoLimitSnapshot,
+        now_instant: Instant,
+        now_epoch_ms: i64,
+    ) -> Self {
+        let max_wait = Duration::from_secs(*AUTO_LIMIT_BACKOFF_SECS.last().unwrap_or(&600));
+        let next_allowed = snapshot
+            .cooldown_until_ms
+            .filter(|&until| until > now_epoch_ms)
+            .map(|until| {
+                let remaining_ms =
+                    (until.saturating_sub(now_epoch_ms)).min(max_wait.as_millis() as i64) as u64;
+                now_instant + Duration::from_millis(remaining_ms)
+            });
+        Self {
+            next_allowed,
+            consecutive_failures: snapshot.consecutive_failures,
+        }
+    }
+
     pub(crate) fn can_trigger(&self, now: Instant) -> bool {
         self.next_allowed.is_none_or(|until| now >= until)
     }
@@ -326,7 +349,8 @@ fn run_watcher(
 ) {
     let log_path = isolated_log_path(&base);
     let mut cursor = LogCursor::at_eof(&log_path);
-    let mut policy = CooldownPolicy::default();
+    let mut policy =
+        CooldownPolicy::from_snapshot(&load_auto_limit_state(&base), Instant::now(), now_ms());
     loop {
         if stop.wait_timeout(AUTO_LIMIT_POLL_INTERVAL) {
             break;

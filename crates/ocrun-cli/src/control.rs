@@ -98,7 +98,7 @@ pub(crate) fn start_control(
     stop: Arc<AtomicBool>,
     gateway: Option<Arc<Gateway>>,
     config: Config,
-    managed_usque: Arc<Mutex<Option<ManagedUsque>>>,
+    managed_usque: Arc<Mutex<ManagedUsqueState>>,
 ) -> Result<thread::JoinHandle<()>, String> {
     let listener = bind_control_listener(&socket)?;
     start_control_with_listener(
@@ -121,7 +121,7 @@ pub(crate) fn start_control_with_listener(
     stop: Arc<AtomicBool>,
     gateway: Option<Arc<Gateway>>,
     config: Config,
-    managed_usque: Arc<Mutex<Option<ManagedUsque>>>,
+    managed_usque: Arc<Mutex<ManagedUsqueState>>,
     auto_limit: Arc<Mutex<AutoLimitSnapshot>>,
     claimed: ClaimedControlListener,
 ) -> Result<thread::JoinHandle<()>, String> {
@@ -166,7 +166,18 @@ pub(crate) fn start_control_with_listener(
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .clone();
-                        json!({"ok":true,"backend":live_config.backend.to_string(),"routing":live_config.routing,"generation":gateway.as_ref().map_or(0, |g| g.generation()),"connections":gateway.as_ref().map_or(0, |g| g.connection_count()),"oldConnections":gateway.as_ref().map_or(0, |g| g.old_connection_count()),"port":gateway.as_ref().map(|g| g.port()),"autoRotate":auto_rotate})
+                        let usque_alive = (live_config.backend == Backend::Usque
+                            && live_config.routing)
+                            .then(|| {
+                                managed_usque
+                                    .lock()
+                                    .ok()
+                                    .and_then(|mut guard| {
+                                        guard.active.as_mut().map(ManagedUsque::is_alive)
+                                    })
+                                    .unwrap_or(false)
+                            });
+                        json!({"ok":true,"backend":live_config.backend.to_string(),"routing":live_config.routing,"generation":gateway.as_ref().map_or(0, |g| g.generation()),"connections":gateway.as_ref().map_or(0, |g| g.connection_count()),"oldConnections":gateway.as_ref().map_or(0, |g| g.old_connection_count()),"port":gateway.as_ref().map(|g| g.port()),"usqueAlive":usque_alive,"autoRotate":auto_rotate})
                     },
                     "swap" | "swap_direct" => match gateway.as_ref() {
                         Some(g) if method == "swap_direct" || request["upstream"].as_str() == Some("direct") || request["upstream"].is_null() => json!({"ok":true,"generation":g.set_direct()}),
@@ -250,7 +261,7 @@ pub(crate) fn start_control(
     _: Arc<AtomicBool>,
     _: Option<Arc<Gateway>>,
     _: Config,
-    _: Arc<Mutex<Option<ManagedUsque>>>,
+    _: Arc<Mutex<ManagedUsqueState>>,
 ) -> Result<thread::JoinHandle<()>, String> {
     Err("control socket requires Unix domain sockets".into())
 }
@@ -464,28 +475,37 @@ pub(crate) fn rotate_with_force(
 fn apply_managed_usque_swap(
     live_config: &mut Config,
     gateway: &Arc<Gateway>,
-    managed_usque: &Arc<Mutex<Option<ManagedUsque>>>,
+    managed_usque: &Arc<Mutex<ManagedUsqueState>>,
 ) -> Result<u64, String> {
     let mut guard = managed_usque
         .lock()
         .map_err(|_| "usque process lock is poisoned".to_owned())?;
-    let reuse_port = guard.as_mut().and_then(|proc| {
-        let alive = matches!(proc.child.try_wait(), Ok(None));
-        let ready = alive && usque_socks_ready(SocketAddr::from((Ipv4Addr::LOCALHOST, proc.port)));
-        ready.then_some(proc.port)
-    });
+    let reuse_port = if let Some(proc) = guard.active.as_mut() {
+        if !proc.is_alive() {
+            guard.active.take();
+            None
+        } else if usque_socks_ready(SocketAddr::from((Ipv4Addr::LOCALHOST, proc.port))) {
+            Some(proc.port)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let port = match reuse_port {
         Some(port) => port,
         None => {
             let started = start_usque(&usque_config_path(live_config), free_loopback_port()?)?;
-            let port = started.port;
-            *guard = Some(started);
-            port
+            swap_live_usque_route(gateway, &mut guard, started)
         }
     };
     live_config.usque_port = port;
     live_config.routing = true;
-    Ok(gateway.set_upstream(usque_upstream(port)))
+    Ok(if reuse_port.is_some() {
+        gateway.set_upstream(usque_upstream(port))
+    } else {
+        gateway.generation()
+    })
 }
 
 pub(crate) fn swap_live_route(

@@ -115,6 +115,9 @@ pub(crate) fn status_outputs(config: &Config, details: &StatusDetails<'_>) -> (V
             "gateway: port={port} generation={} connections={} old={}\n",
             live["generation"], live["connections"], live["oldConnections"]
         ));
+        if live["usqueAlive"].as_bool() == Some(false) {
+            text.push_str("usque process: exited (will restart on next swap/rotate)\n");
+        }
     } else if details.gateway_busy {
         text.push_str("gateway: busy (rotating)\n");
     } else {
