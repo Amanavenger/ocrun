@@ -219,6 +219,38 @@ pub(crate) enum ProfileCommand {
     },
     Clear,
     Show,
+    Repo {
+        #[command(subcommand)]
+        command: ProfileRepoCommand,
+    },
+    Sync,
+}
+#[derive(Subcommand)]
+pub(crate) enum ProfileRepoCommand {
+    Set {
+        #[arg(allow_hyphen_values = true)]
+        repo: String,
+        #[arg(long = "ref", default_value = "main", allow_hyphen_values = true)]
+        git_ref: String,
+        #[arg(
+            long = "manifest",
+            default_value = "manifest.json",
+            allow_hyphen_values = true
+        )]
+        manifest_path: String,
+    },
+    Show,
+    Clear,
+    Pin {
+        #[arg(allow_hyphen_values = true)]
+        model_prefix: String,
+        #[arg(allow_hyphen_values = true)]
+        repo_path: String,
+    },
+    Unpin {
+        #[arg(allow_hyphen_values = true)]
+        model_prefix: String,
+    },
 }
 #[derive(Clone, Copy, ValueEnum)]
 pub(crate) enum RoutingMode {

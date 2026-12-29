@@ -896,6 +896,8 @@ fn busy_gateway_status_reports_rotating_instead_of_inactive() {
         auto_rotate: &auto_rotate,
         profiles_enabled: false,
         profiles_mapped: 0,
+        profiles_remote_repo: None,
+        profiles_remote_cached: 0,
     };
     let (data, text) = status_outputs(&config, &details);
     assert!(text.contains("gateway: busy (rotating)"), "{text}");
@@ -947,6 +949,8 @@ fn status_outputs_redact_credentials() {
         auto_rotate: &auto_rotate,
         profiles_enabled: false,
         profiles_mapped: 0,
+        profiles_remote_repo: None,
+        profiles_remote_cached: 0,
     };
     let (data, text) = status_outputs(&config, &details);
     let json_text = data.to_string();
@@ -1005,6 +1009,8 @@ fn usque_status_shows_binary_config_warp_and_cooldown_without_warp_cli_fields() 
         auto_rotate: &auto_rotate,
         profiles_enabled: false,
         profiles_mapped: 0,
+        profiles_remote_repo: None,
+        profiles_remote_cached: 0,
     };
     let (data, text) = status_outputs(&config, &details);
     assert!(text.contains("Cloudflare trace: 2a09:bac5:40e6:a82::1 warp=on colo=DEL"));
@@ -2275,6 +2281,8 @@ fn status_outputs_reports_exited_live_usque_process() {
         auto_rotate: &AutoLimitSnapshot::default(),
         profiles_enabled: false,
         profiles_mapped: 0,
+        profiles_remote_repo: None,
+        profiles_remote_cached: 0,
     };
     let (_, text) = status_outputs(&config, &details);
     assert!(text.contains("usque process: exited (will restart on next swap/rotate)"));
@@ -2476,6 +2484,8 @@ fn ssh_rotation_single_vs_multi_and_grace_retirement() {
         auto_rotate: &AutoLimitSnapshot::default(),
         profiles_enabled: false,
         profiles_mapped: 0,
+        profiles_remote_repo: None,
+        profiles_remote_cached: 0,
     };
     let (data, text) = status_outputs(&config, &details);
     assert!(text.contains("ssh process: exited (will restart on next swap/rotate)"));
@@ -2613,6 +2623,8 @@ fn failover_chain_parsing_skipping_direct_and_primary_persistence() {
         auto_rotate: &AutoLimitSnapshot::default(),
         profiles_enabled: false,
         profiles_mapped: 0,
+        profiles_remote_repo: None,
+        profiles_remote_cached: 0,
     };
     let (data, text) = status_outputs(&refusal_config, &details);
     assert!(text.contains("backend: usque (active failover: direct)"));
@@ -2873,6 +2885,8 @@ fn wireproxy_profile_validation_permissions_and_redaction() {
         auto_rotate: &AutoLimitSnapshot::default(),
         profiles_enabled: false,
         profiles_mapped: 0,
+        profiles_remote_repo: None,
+        profiles_remote_cached: 0,
     };
     let (data, text) = status_outputs(&config, &details);
     assert!(text.contains("wireproxy process: exited (will restart on next swap/rotate)"));
@@ -3319,6 +3333,8 @@ fn profiles_state_validation_permissions_sync_matching_and_status() {
         auto_rotate: &AutoLimitSnapshot::default(),
         profiles_enabled: state.enabled,
         profiles_mapped: state.mappings.len(),
+        profiles_remote_repo: None,
+        profiles_remote_cached: 0,
     };
     let (data, text) = status_outputs(&Config::default(), &details);
     assert_eq!(data["profilesEnabled"], true);
@@ -3338,7 +3354,10 @@ fn profiles_state_validation_permissions_sync_matching_and_status() {
         fs::read_to_string(&tui_plugin_path).unwrap(),
         PROFILE_TUI_PLUGIN_SOURCE
     );
-    assert!(PROFILE_PLUGIN_SOURCE.contains("/ocprofile [on|off|toggle|status]"));
+    assert!(
+        PROFILE_PLUGIN_SOURCE
+            .contains("/ocprofile [on|off|toggle|sync|status|repo set|pin|unpin|show|clear]")
+    );
     assert!(PROFILE_PLUGIN_SOURCE.contains("hook calls:"));
     assert!(PROFILE_TUI_PLUGIN_SOURCE.contains("Toggle ocrun profiles"));
     assert!(PROFILE_TUI_PLUGIN_SOURCE.contains("Profiles: ON"));
@@ -3440,5 +3459,707 @@ fn profiles_state_validation_permissions_sync_matching_and_status() {
     assert!(Cli::try_parse_from(["ocrun", "profile", "clear"]).is_ok());
     assert!(Cli::try_parse_from(["ocrun", "profile", "show"]).is_ok());
 
+    let _ = fs::remove_dir_all(&base);
+}
+
+struct MockHttpRoute {
+    status: u16,
+    etag: Option<String>,
+    body: String,
+    expected_if_none_match: Option<String>,
+    not_modified_if_etag_matches: bool,
+}
+
+type MockSeenRequests = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+fn spawn_mock_profile_server(
+    routes: Arc<Mutex<std::collections::HashMap<String, MockHttpRoute>>>,
+) -> (String, MockSeenRequests, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let stop_clone = Arc::clone(&stop);
+    let seen_clone = Arc::clone(&seen);
+    let handle = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !stop_clone.load(Ordering::Acquire) && Instant::now() < deadline {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut req_buf = vec![0u8; 8192];
+            let Ok(n) = stream.read(&mut req_buf) else {
+                continue;
+            };
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            let mut lines = req.lines();
+            let request_line = lines.next().unwrap_or("");
+            let path = request_line.split_whitespace().nth(1).unwrap_or("");
+            if path == "/__stop__" {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                break;
+            }
+            let inm = lines.find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case("if-none-match")
+                    .then(|| v.trim().to_owned())
+            });
+            seen_clone
+                .lock()
+                .unwrap()
+                .push((path.to_owned(), inm.clone()));
+
+            let (status, etag, body) = {
+                let map = routes.lock().unwrap();
+                match map.get(path) {
+                    Some(route) => {
+                        let matched_etag = route.not_modified_if_etag_matches
+                            && route.etag.is_some()
+                            && inm.as_deref() == route.etag.as_deref();
+                        if matched_etag
+                            || (route.expected_if_none_match.is_some()
+                                && inm == route.expected_if_none_match)
+                        {
+                            (304, route.etag.clone(), String::new())
+                        } else {
+                            (route.status, route.etag.clone(), route.body.clone())
+                        }
+                    }
+                    None => (404, None, "not found".to_owned()),
+                }
+            };
+            let reason = match status {
+                200 => "OK",
+                304 => "Not Modified",
+                404 => "Not Found",
+                500 => "Internal Server Error",
+                _ => "Error",
+            };
+            let etag_header = etag.map(|e| format!("ETag: {e}\r\n")).unwrap_or_default();
+            let resp = format!(
+                "HTTP/1.1 {status} {reason}\r\n{etag_header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    (base_url, seen, handle)
+}
+
+#[test]
+fn profile_remote_validation_legacy_compat_and_sha256() {
+    // FIPS 180-4 SHA-256 test vector.
+    assert_eq!(
+        sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(remote_local_name("prompts/model.md").len(), 32);
+    assert!(validate_profile_name(&remote_local_name("prompts/model.md")).is_ok());
+
+    // URL normalization & strict rejection.
+    assert_eq!(
+        normalize_github_repo("acme/profiles").unwrap(),
+        "acme/profiles"
+    );
+    assert_eq!(
+        normalize_github_repo("https://github.com/acme/profiles").unwrap(),
+        "acme/profiles"
+    );
+    assert_eq!(
+        normalize_github_repo("https://github.com/acme/profiles.git/").unwrap(),
+        "acme/profiles"
+    );
+    for bad in [
+        "",
+        "-evil/repo",
+        "owner",
+        "owner/repo/extra",
+        "http://github.com/acme/profiles",
+        "https://evil.example/acme/profiles",
+        "https://api.github.com/acme/profiles",
+        "https://github.com/acme/../profiles",
+        "https://github.com/acme/profiles?token=1",
+        "ssh://git@github.com/acme/profiles",
+        "owner/repo with space",
+    ] {
+        assert!(
+            normalize_github_repo(bad).is_err(),
+            "expected repo reject for {bad:?}"
+        );
+    }
+
+    assert_eq!(validate_git_ref("main").unwrap(), "main");
+    assert_eq!(validate_git_ref("release/v1.0").unwrap(), "release/v1.0");
+    for bad in [
+        "", "-main", "a..b", "bad ref", "a?b", "a#b", "/main", "main/",
+    ] {
+        assert!(
+            validate_git_ref(bad).is_err(),
+            "expected ref reject for {bad:?}"
+        );
+    }
+
+    assert_eq!(
+        validate_repo_rel_path("manifest.json", false).unwrap(),
+        "manifest.json"
+    );
+    assert_eq!(
+        validate_repo_rel_path("prompts/Model Profile.md", true).unwrap(),
+        "prompts/Model Profile.md"
+    );
+    for bad in [
+        "",
+        "/abs.md",
+        "-flag.md",
+        "../escape.md",
+        "dir/../escape.md",
+        ".hidden/a.md",
+        "dir/.secret.md",
+        "a\\b.md",
+        "a?b.md",
+        "a#b.md",
+        "dir//a.md",
+    ] {
+        assert!(
+            validate_repo_rel_path(bad, true).is_err(),
+            "expected path reject for {bad:?}"
+        );
+    }
+    assert!(validate_repo_rel_path("prompts/not-md.txt", true).is_err());
+
+    // Legacy v0.7.0 state.json (no remote field) deserializes cleanly.
+    let legacy: ProfileState =
+        serde_json::from_str(r#"{"enabled":true,"mappings":{"m":"local"}}"#).unwrap();
+    assert!(legacy.enabled);
+    assert_eq!(legacy.mappings.get("m").map(String::as_str), Some("local"));
+    assert!(legacy.remote.is_none());
+
+    // Normalized tree stem matching (compact alphanumeric version match without date suffix).
+    let mut tree_map = std::collections::BTreeMap::new();
+    tree_map.insert(
+        "deepseekv4-1-flash-1214".into(),
+        "deepseekv4-1-flash-1214.md".into(),
+    );
+    let tree_remote = RemoteProfileConfig {
+        repo: "acme/profiles".into(),
+        index_kind: "tree".into(),
+        mappings: tree_map,
+        ..RemoteProfileConfig::default()
+    };
+    assert_eq!(
+        match_remote_profile("opencode", "deepseek-v4.1-flash", &tree_remote),
+        Some(("deepseekv4-1-flash-1214", "deepseekv4-1-flash-1214.md"))
+    );
+    assert_eq!(
+        match_remote_profile("opencode", "deepseek-v4.1-flash-free", &tree_remote),
+        Some(("deepseekv4-1-flash-1214", "deepseekv4-1-flash-1214.md"))
+    );
+    assert_eq!(
+        match_remote_profile("opencode", "other-model", &tree_remote),
+        None
+    );
+
+    // Production plugin invariants (locked hosts, single badge slot, /ocprofile repo + sync, toast notices).
+    assert!(
+        PROFILE_PLUGIN_SOURCE
+            .contains("/ocprofile [on|off|toggle|sync|status|repo set|pin|unpin|show|clear]")
+    );
+    assert!(PROFILE_PLUGIN_SOURCE.contains(r#"LAST_NOTICE_FILE = ".last-notice.json""#));
+    assert!(PROFILE_PLUGIN_SOURCE.contains("missing: no profile for "));
+    assert!(PROFILE_PLUGIN_SOURCE.contains("repo\\s+set\\s+"));
+    assert!(PROFILE_PLUGIN_SOURCE.contains("repo\\s+pin\\s+"));
+    assert!(PROFILE_PLUGIN_SOURCE.contains("repo\\s+unpin\\s+"));
+    assert!(PROFILE_PLUGIN_SOURCE.contains("repo show"));
+    assert!(PROFILE_PLUGIN_SOURCE.contains("repo clear"));
+    assert!(PROFILE_PLUGIN_SOURCE.contains("referencedRemotePaths"));
+    // emitMissingNotice must never call ctx.session.synthetic inside the context hook.
+    let emit_body = PROFILE_PLUGIN_SOURCE
+        .split("const emitMissingNotice =")
+        .nth(1)
+        .and_then(|rest| rest.split("const formatRepoSummary =").next())
+        .expect("emitMissingNotice block missing");
+    assert!(emit_body.contains("LAST_NOTICE_FILE"));
+    assert!(!emit_body.contains("ctx.session.synthetic"));
+    let context_body = PROFILE_PLUGIN_SOURCE
+        .split(r#"await ctx.session.hook("context""#)
+        .nth(1)
+        .and_then(|rest| rest.split("await ctx.command.transform").next())
+        .expect("context hook block missing");
+    assert!(!context_body.contains("ctx.session.synthetic"));
+    assert!(PROFILE_PLUGIN_SOURCE.contains("https://api.github.com"));
+    assert!(PROFILE_PLUGIN_SOURCE.contains("https://raw.githubusercontent.com"));
+    assert!(PROFILE_PLUGIN_SOURCE.contains("AbortSignal.timeout"));
+    assert!(PROFILE_PLUGIN_SOURCE.contains("INDEX_ERROR_BACKOFF_MS"));
+    assert!(PROFILE_PLUGIN_SOURCE.contains("skipConditional"));
+    assert!(PROFILE_PLUGIN_SOURCE.contains("content-length"));
+    assert!(PROFILE_PLUGIN_SOURCE.contains("getReader"));
+    assert!(PROFILE_PLUGIN_SOURCE.contains("assertAllowedGitHubUrl(res.url)"));
+    assert!(PROFILE_PLUGIN_SOURCE.contains("assertAllowedGitHubUrl(treeRes.url)"));
+    assert!(PROFILE_PLUGIN_SOURCE.contains("pruneOrphanRemoteFiles"));
+    assert!(PROFILE_TUI_PLUGIN_SOURCE.contains("prompt.footer.status"));
+    assert!(PROFILE_TUI_PLUGIN_SOURCE.contains(".last-notice.json"));
+    assert!(PROFILE_TUI_PLUGIN_SOURCE.contains("variant: \"warning\""));
+    assert!(!PROFILE_TUI_PLUGIN_SOURCE.contains(r#"append: "home.footer.status""#));
+    assert!(!PROFILE_TUI_PLUGIN_SOURCE.contains("fetch("));
+    assert!(!PROFILE_TUI_PLUGIN_SOURCE.contains("api.github.com"));
+    assert!(!PROFILE_TUI_PLUGIN_SOURCE.contains("raw.githubusercontent.com"));
+    assert!(!PROFILE_TUI_PLUGIN_SOURCE.contains("maybeBackgroundSync"));
+    assert!(!PROFILE_PLUGIN_SOURCE.contains("OCRUN_PROFILES_TEST_BASE_URL"));
+
+    // CLI parsing for repo set|pin|unpin|show|clear and sync subcommands.
+    assert!(
+        Cli::try_parse_from([
+            "ocrun",
+            "profile",
+            "repo",
+            "set",
+            "https://github.com/acme/profiles",
+            "--ref",
+            "main",
+            "--manifest",
+            "manifest.json"
+        ])
+        .is_ok()
+    );
+    assert!(Cli::try_parse_from(["ocrun", "profile", "repo", "set", "-bad"]).is_ok());
+    assert!(
+        Cli::try_parse_from([
+            "ocrun",
+            "profile",
+            "repo",
+            "pin",
+            "sonnet",
+            "Anthropic/Sonnet v2.md"
+        ])
+        .is_ok()
+    );
+    assert!(Cli::try_parse_from(["ocrun", "profile", "repo", "unpin", "sonnet"]).is_ok());
+    assert!(Cli::try_parse_from(["ocrun", "profile", "repo", "show"]).is_ok());
+    assert!(Cli::try_parse_from(["ocrun", "profile", "repo", "clear"]).is_ok());
+    assert!(Cli::try_parse_from(["ocrun", "profile", "sync"]).is_ok());
+
+    // Precedence check: remote.pins beats remote.mappings (and dual-tier longest-prefix applies).
+    let mut pin_map = std::collections::BTreeMap::new();
+    pin_map.insert("sonnet".into(), "Anthropic/Sonnet v2.md".into());
+    let mut auto_map = std::collections::BTreeMap::new();
+    auto_map.insert("opencode/sonnet".into(), "auto/sonnet.md".into());
+    let pinned_remote = RemoteProfileConfig {
+        repo: "acme/profiles".into(),
+        index_kind: "tree".into(),
+        pins: pin_map,
+        mappings: auto_map,
+        ..RemoteProfileConfig::default()
+    };
+    assert_eq!(
+        match_remote_profile("opencode", "sonnet-4", &pinned_remote),
+        Some(("sonnet", "Anthropic/Sonnet v2.md"))
+    );
+}
+
+#[test]
+fn profile_remote_sync_manifest_etag_update_error_and_precedence() {
+    let base = std::env::temp_dir().join(format!("ocprof-sync-{}", std::process::id()));
+    let src_dir = base.join("src");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&src_dir).unwrap();
+
+    // Configure manual local mapping first to verify precedence + clear preservation.
+    let local_md = src_dir.join("local.md");
+    fs::write(&local_md, "MANUAL_LOCAL_SENTINEL\n").unwrap();
+    set_profile_mapping(&base, "model-a", local_md.to_str().unwrap()).unwrap();
+    set_profiles_enabled(&base, true).unwrap();
+
+    let saved = set_profile_repo(
+        &base,
+        "https://github.com/acme/profiles",
+        "main",
+        "manifest.json",
+    )
+    .unwrap();
+    assert_eq!(saved.repo, "acme/profiles");
+
+    let routes = Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let manifest_path = "/acme/profiles/main/manifest.json";
+    let file_path_raw = "/acme/profiles/main/prompts/Model%20One.md";
+    {
+        let mut map = routes.lock().unwrap();
+        map.insert(
+            manifest_path.to_owned(),
+            MockHttpRoute {
+                status: 200,
+                etag: Some("\"idx-v1\"".into()),
+                body: r#"{"mappings":{"model-a":"prompts/Model One.md"}}"#.into(),
+                expected_if_none_match: None,
+                not_modified_if_etag_matches: true,
+            },
+        );
+        map.insert(
+            file_path_raw.to_owned(),
+            MockHttpRoute {
+                status: 200,
+                etag: Some("\"file-v1\"".into()),
+                body: "REMOTE_BODY_V1_SECRET\n".into(),
+                expected_if_none_match: None,
+                not_modified_if_etag_matches: true,
+            },
+        );
+    }
+
+    let (mock_url, seen, server) = spawn_mock_profile_server(Arc::clone(&routes));
+    let endpoints = RemoteEndpoints {
+        api_base: mock_url.clone(),
+        raw_base: mock_url.clone(),
+    };
+
+    // 1. Cold download (200 OK) caches file under profiles/remote/ with 0600 perms and saves ETag.
+    let r1 = sync_remote_profiles_with_endpoints(&base, &endpoints, Duration::from_secs(5), false)
+        .unwrap();
+    assert_eq!(
+        (r1.updated, r1.unchanged, r1.failed, r1.cached),
+        (1, 0, 0, 1)
+    );
+    let state1 = load_profile_state(&base);
+    let remote1 = state1.remote.as_ref().unwrap();
+    assert_eq!(remote1.index_kind, "manifest");
+    assert_eq!(remote1.index_etag, "\"idx-v1\"");
+    let cached_meta = remote1.files.get("prompts/Model One.md").unwrap();
+    assert_eq!(cached_meta.etag, "\"file-v1\"");
+    let cached_path = remote_profile_file_path(&base, &cached_meta.local_name);
+    assert_eq!(
+        fs::read_to_string(&cached_path).unwrap(),
+        "REMOTE_BODY_V1_SECRET\n"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(profiles_remote_dir(&base))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&cached_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let mtime_v1 = fs::metadata(&cached_path).unwrap().modified().unwrap();
+
+    // 2. Conditional re-sync (304 Not Modified) keeps cached file and mtime untouched.
+    thread::sleep(Duration::from_millis(25));
+    seen.lock().unwrap().clear();
+    let r2 = sync_remote_profiles_with_endpoints(&base, &endpoints, Duration::from_secs(5), false)
+        .unwrap();
+    assert_eq!((r2.updated, r2.unchanged, r2.failed), (0, 1, 0));
+    assert_eq!(
+        fs::metadata(&cached_path).unwrap().modified().unwrap(),
+        mtime_v1
+    );
+    {
+        let requests = seen.lock().unwrap();
+        assert!(
+            requests
+                .iter()
+                .any(|(p, inm)| p == manifest_path && inm.as_deref() == Some("\"idx-v1\""))
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|(p, inm)| p == file_path_raw && inm.as_deref() == Some("\"file-v1\""))
+        );
+    }
+
+    // 3. Updated remote file (200 OK with new ETag) replaces cached file atomically.
+    {
+        let mut map = routes.lock().unwrap();
+        let f = map.get_mut(file_path_raw).unwrap();
+        f.etag = Some("\"file-v2\"".into());
+        f.body = "REMOTE_BODY_V2_SECRET\n".into();
+    }
+    let r3 = sync_remote_profiles_with_endpoints(&base, &endpoints, Duration::from_secs(5), false)
+        .unwrap();
+    assert_eq!((r3.updated, r3.unchanged, r3.failed), (1, 0, 0));
+    assert_eq!(
+        fs::read_to_string(&cached_path).unwrap(),
+        "REMOTE_BODY_V2_SECRET\n"
+    );
+    assert_eq!(
+        load_profile_state(&base)
+            .remote
+            .unwrap()
+            .files
+            .get("prompts/Model One.md")
+            .unwrap()
+            .etag,
+        "\"file-v2\""
+    );
+
+    // 4. 500 error on index keeps existing cached file intact and records lastError.
+    {
+        let mut map = routes.lock().unwrap();
+        let idx = map.get_mut(manifest_path).unwrap();
+        idx.status = 500;
+        idx.not_modified_if_etag_matches = false;
+    }
+    let err = sync_remote_profiles_with_endpoints(&base, &endpoints, Duration::from_secs(5), false)
+        .unwrap_err();
+    assert!(err.contains("HTTP 500"), "{err}");
+    assert_eq!(
+        fs::read_to_string(&cached_path).unwrap(),
+        "REMOTE_BODY_V2_SECRET\n"
+    );
+    assert!(
+        load_profile_state(&base)
+            .remote
+            .unwrap()
+            .last_error
+            .contains("HTTP 500")
+    );
+
+    // Manual local mapping always takes precedence over remote mapping, and summaries redact bodies.
+    let state_after = load_profile_state(&base);
+    assert_eq!(
+        match_profile_prefix("opencode", "model-a", &state_after.mappings),
+        Some(("model-a", "local"))
+    );
+    let summary = format_profiles_summary(&base);
+    assert!(summary.contains("remote: acme/profiles@main (1 cached, 1 mapped)"));
+    assert!(!summary.contains("REMOTE_BODY_V2_SECRET"));
+    assert!(!summary.contains("MANUAL_LOCAL_SENTINEL"));
+    let repo_summary = format_profile_repo_summary(&base);
+    assert!(repo_summary.contains("repo: acme/profiles@main"));
+    assert!(repo_summary.contains("prompts/Model One.md"));
+    assert!(!repo_summary.contains("REMOTE_BODY_V2_SECRET"));
+
+    // Status text + JSON surface remote repo and cached count.
+    let details = StatusDetails {
+        live: None,
+        gateway_busy: false,
+        trace: None,
+        trace_colo: None,
+        trace_v4: None,
+        trace_v6: None,
+        warp_service: "",
+        warp_tunnel: "unavailable",
+        warp_proxy_owner: None,
+        usque_binary: "",
+        usque_config_exists: false,
+        wireproxy_binary: "",
+        wireproxy_profiles: &[],
+        tor_owner: None,
+        cooldown: None,
+        ledger_buckets: 0,
+        ledger_candidates: 0,
+        rotations_last_hour: 0,
+        max_rotations_per_hour: 30,
+        auto_rotate: &AutoLimitSnapshot::default(),
+        profiles_enabled: true,
+        profiles_mapped: 1,
+        profiles_remote_repo: Some("acme/profiles@main"),
+        profiles_remote_cached: 1,
+    };
+    let (data, text) = status_outputs(&Config::default(), &details);
+    assert_eq!(data["profilesRemote"]["repo"], "acme/profiles@main");
+    assert_eq!(data["profilesRemote"]["cached"], 1);
+    assert!(text.contains("profiles: on (1 mapped, remote: acme/profiles@main, 1 cached)"));
+
+    // Clearing repo removes profiles/remote/ without touching manual local .md files.
+    assert!(clear_profile_repo(&base).unwrap());
+    assert!(!profiles_remote_dir(&base).exists());
+    assert!(profile_file_path(&base, "local").is_file());
+    assert!(load_profile_state(&base).remote.is_none());
+
+    // Orphan pruning on manifest update removes stale unpinned files while preserving pinned ones.
+    set_profile_repo(&base, "acme/profiles", "main", "manifest.json").unwrap();
+    let pinned_raw = "/acme/profiles/main/Anthropic/Sonnet%20v2.md";
+    routes.lock().unwrap().insert(
+        pinned_raw.to_owned(),
+        MockHttpRoute {
+            status: 200,
+            etag: Some("\"pin-v1\"".into()),
+            body: "PINNED_BODY_V1\n".into(),
+            expected_if_none_match: None,
+            not_modified_if_etag_matches: true,
+        },
+    );
+    let (pin_prefix, pin_rel) =
+        pin_remote_profile(&base, "Sonnet", "Anthropic/Sonnet v2.md").unwrap();
+    assert_eq!(
+        (pin_prefix.as_str(), pin_rel.as_str()),
+        ("sonnet", "Anthropic/Sonnet v2.md")
+    );
+    assert!(pin_remote_profile(&base, "bad", "../escape.md").is_err());
+    {
+        let mut map = routes.lock().unwrap();
+        let idx = map.get_mut(manifest_path).unwrap();
+        idx.status = 200;
+        idx.etag = Some("\"idx-v2\"".into());
+        idx.body = r#"{"mappings":{"model-a":"prompts/Model One.md"}}"#.into();
+        idx.not_modified_if_etag_matches = true;
+    }
+    let pin_sync =
+        sync_remote_profiles_with_endpoints(&base, &endpoints, Duration::from_secs(5), false)
+            .unwrap();
+    assert_eq!(pin_sync.updated, 2);
+    let after_pin_sync = load_profile_state(&base).remote.unwrap();
+    let kept_path = remote_profile_file_path(
+        &base,
+        &after_pin_sync
+            .files
+            .get("prompts/Model One.md")
+            .unwrap()
+            .local_name,
+    );
+    let pinned_path = remote_profile_file_path(
+        &base,
+        &after_pin_sync
+            .files
+            .get("Anthropic/Sonnet v2.md")
+            .unwrap()
+            .local_name,
+    );
+    assert!(kept_path.is_file());
+    assert!(pinned_path.is_file());
+    assert!(format_profile_repo_summary(&base).contains("pin: sonnet -> Anthropic/Sonnet v2.md"));
+    let orphan_path = remote_profile_file_path(&base, &remote_local_name("prompts/Old.md"));
+    fs::write(&orphan_path, "OLD\n").unwrap();
+    {
+        let mut map = routes.lock().unwrap();
+        let idx = map.get_mut(manifest_path).unwrap();
+        idx.etag = Some("\"idx-v3\"".into());
+        idx.body = r#"{"mappings":{}}"#.into();
+    }
+    sync_remote_profiles_with_endpoints(&base, &endpoints, Duration::from_secs(5), false).unwrap();
+    assert!(!kept_path.exists());
+    assert!(!orphan_path.exists());
+    // Pinned file survives index refresh and orphan pruning, and keeps updating via ETag.
+    assert!(pinned_path.is_file());
+    {
+        let mut map = routes.lock().unwrap();
+        let p = map.get_mut(pinned_raw).unwrap();
+        p.etag = Some("\"pin-v2\"".into());
+        p.body = "PINNED_BODY_V2\n".into();
+    }
+    sync_remote_profiles_with_endpoints(&base, &endpoints, Duration::from_secs(5), false).unwrap();
+    assert_eq!(
+        fs::read_to_string(&pinned_path).unwrap(),
+        "PINNED_BODY_V2\n"
+    );
+    assert_eq!(unpin_remote_profile(&base, "Sonnet").unwrap(), "sonnet");
+    assert!(unpin_remote_profile(&base, "sonnet").is_err());
+    sync_remote_profiles_with_endpoints(&base, &endpoints, Duration::from_secs(5), false).unwrap();
+    assert!(!pinned_path.exists());
+    assert!(load_profile_state(&base).remote.unwrap().files.is_empty());
+
+    // clear_profiles removes both manual local .md files and profiles/remote/.
+    fs::create_dir_all(profiles_remote_dir(&base)).unwrap();
+    fs::write(orphan_path.clone(), "LEFTOVER\n").unwrap();
+    assert_eq!(clear_profiles(&base).unwrap(), 1);
+    assert!(!profile_file_path(&base, "local").exists());
+    assert!(!profiles_remote_dir(&base).exists());
+    assert_eq!(load_profile_state(&base), ProfileState::default());
+
+    // Stop mock server cleanly.
+    let _ = ureq::get(&format!("{mock_url}/__stop__")).call();
+    let _ = server.join();
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn profile_remote_sync_falls_back_to_git_trees_on_manifest_404() {
+    let base = std::env::temp_dir().join(format!("ocprof-tree-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    set_profile_repo(&base, "acme/tree-repo", "main", "manifest.json").unwrap();
+
+    let routes = Arc::new(Mutex::new(std::collections::HashMap::new()));
+    {
+        let mut map = routes.lock().unwrap();
+        // manifest.json intentionally omitted => 404 triggers Git Trees API fallback.
+        map.insert(
+            "/repos/acme/tree-repo/git/trees/main?recursive=1".to_owned(),
+            MockHttpRoute {
+                status: 200,
+                etag: Some("\"tree-v1\"".into()),
+                body: serde_json::json!({
+                    "tree": [
+                        {"type": "blob", "path": "README.md"},
+                        {"type": "blob", "path": "AGENTS.md"},
+                        {"type": "blob", "path": "docs/CHANGELOG.md"},
+                        {"type": "blob", "path": ".github/hidden.md"},
+                        {"type": "blob", "path": "models/deepseekv4_1_flash_1214.md"},
+                        {"type": "blob", "path": "models/Alpha Model.md"},
+                    ]
+                })
+                .to_string(),
+                expected_if_none_match: None,
+                not_modified_if_etag_matches: true,
+            },
+        );
+        map.insert(
+            "/acme/tree-repo/main/models/deepseekv4_1_flash_1214.md".to_owned(),
+            MockHttpRoute {
+                status: 200,
+                etag: Some("\"ds-v1\"".into()),
+                body: "DEEPSEEK_PROFILE\n".into(),
+                expected_if_none_match: None,
+                not_modified_if_etag_matches: true,
+            },
+        );
+        map.insert(
+            "/acme/tree-repo/main/models/Alpha%20Model.md".to_owned(),
+            MockHttpRoute {
+                status: 200,
+                etag: Some("\"alpha-v1\"".into()),
+                body: "ALPHA_PROFILE\n".into(),
+                expected_if_none_match: None,
+                not_modified_if_etag_matches: true,
+            },
+        );
+    }
+
+    let (mock_url, _seen, server) = spawn_mock_profile_server(Arc::clone(&routes));
+    let endpoints = RemoteEndpoints {
+        api_base: mock_url.clone(),
+        raw_base: mock_url.clone(),
+    };
+    let report =
+        sync_remote_profiles_with_endpoints(&base, &endpoints, Duration::from_secs(5), false)
+            .unwrap();
+    assert_eq!((report.updated, report.unchanged, report.failed), (2, 0, 0));
+    let state = load_profile_state(&base);
+    let remote = state.remote.unwrap();
+    assert_eq!(remote.index_kind, "tree");
+    assert_eq!(remote.mappings.len(), 2);
+    assert!(remote.mappings.contains_key("deepseekv4-1-flash-1214"));
+    assert!(remote.mappings.contains_key("alpha-model"));
+    assert!(
+        !remote
+            .mappings
+            .values()
+            .any(|p| p.contains("README.md") || p.contains("AGENTS.md") || p.contains("hidden.md"))
+    );
+    assert_eq!(
+        match_remote_profile("opencode", "deepseek-v4.1-flash", &remote),
+        Some((
+            "deepseekv4-1-flash-1214",
+            "models/deepseekv4_1_flash_1214.md"
+        ))
+    );
+
+    let _ = ureq::get(&format!("{mock_url}/__stop__")).call();
+    let _ = server.join();
     let _ = fs::remove_dir_all(&base);
 }

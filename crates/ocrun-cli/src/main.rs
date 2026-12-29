@@ -380,6 +380,63 @@ fn execute(cli: Cli) -> Result<(), String> {
                 print!("{}", format_profiles_summary(&base));
                 Ok(())
             }
+            ProfileCommand::Repo { command } => match command {
+                ProfileRepoCommand::Set {
+                    repo,
+                    git_ref,
+                    manifest_path,
+                } => {
+                    let saved = set_profile_repo(&base, &repo, &git_ref, &manifest_path)?;
+                    println!(
+                        "profile repo saved: {}@{} (manifest: {})",
+                        saved.repo, saved.git_ref, saved.manifest_path
+                    );
+                    Ok(())
+                }
+                ProfileRepoCommand::Show => {
+                    print!("{}", format_profile_repo_summary(&base));
+                    Ok(())
+                }
+                ProfileRepoCommand::Clear => {
+                    let removed = clear_profile_repo(&base)?;
+                    if removed {
+                        println!("profile repo cleared");
+                    } else {
+                        println!("profile repo: none configured");
+                    }
+                    Ok(())
+                }
+                ProfileRepoCommand::Pin {
+                    model_prefix,
+                    repo_path,
+                } => {
+                    let (prefix, rel) = pin_remote_profile(&base, &model_prefix, &repo_path)?;
+                    println!("profile repo pinned: {prefix} -> {rel}");
+                    Ok(())
+                }
+                ProfileRepoCommand::Unpin { model_prefix } => {
+                    let prefix = unpin_remote_profile(&base, &model_prefix)?;
+                    println!("profile repo unpinned: {prefix}");
+                    Ok(())
+                }
+            },
+            ProfileCommand::Sync => {
+                let report = sync_remote_profiles(&base)?;
+                println!(
+                    "profile sync ({}@{}): {} updated, {} unchanged, {} failed ({} mapped, {} cached)",
+                    report.repo,
+                    report.git_ref,
+                    report.updated,
+                    report.unchanged,
+                    report.failed,
+                    report.mappings,
+                    report.cached
+                );
+                if report.failed > 0 && !report.last_error.is_empty() {
+                    println!("last error: {}", report.last_error);
+                }
+                Ok(())
+            }
         },
         Commands::Tor {
             port,

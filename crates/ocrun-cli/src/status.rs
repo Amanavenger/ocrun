@@ -43,6 +43,8 @@ pub(crate) struct StatusDetails<'a> {
     pub(crate) auto_rotate: &'a AutoLimitSnapshot,
     pub(crate) profiles_enabled: bool,
     pub(crate) profiles_mapped: usize,
+    pub(crate) profiles_remote_repo: Option<&'a str>,
+    pub(crate) profiles_remote_cached: usize,
 }
 
 pub(crate) fn status_outputs(config: &Config, details: &StatusDetails<'_>) -> (Value, String) {
@@ -86,6 +88,12 @@ pub(crate) fn status_outputs(config: &Config, details: &StatusDetails<'_>) -> (V
         },
         "profilesEnabled": details.profiles_enabled,
         "profilesMapped": details.profiles_mapped,
+        "profilesRemote": details.profiles_remote_repo.map(|repo| {
+            json!({
+                "repo": repo,
+                "cached": details.profiles_remote_cached,
+            })
+        }),
     });
     match config.backend {
         Backend::Warp => {
@@ -320,8 +328,15 @@ pub(crate) fn status_outputs(config: &Config, details: &StatusDetails<'_>) -> (V
             local_time(until)
         ));
     }
+    let remote_suffix = match details.profiles_remote_repo {
+        Some(repo) => format!(
+            ", remote: {repo}, {} cached",
+            details.profiles_remote_cached
+        ),
+        None => String::new(),
+    };
     text.push_str(&format!(
-        "profiles: {} ({} mapped)\n",
+        "profiles: {} ({} mapped{remote_suffix})\n",
         if details.profiles_enabled {
             "on"
         } else {
@@ -425,6 +440,15 @@ pub(crate) fn status(base: &Path, config: &Config, as_json: bool) -> Result<(), 
         .map(|(_, state)| state.as_str())
         .unwrap_or("unavailable");
     let profile_state = load_profile_state(base);
+    let profiles_remote_repo = profile_state
+        .remote
+        .as_ref()
+        .map(|remote| format!("{}@{}", remote.repo, remote.git_ref));
+    let profiles_remote_cached = profile_state
+        .remote
+        .as_ref()
+        .map(|remote| remote.files.len())
+        .unwrap_or(0);
     let details = StatusDetails {
         live: live.as_ref(),
         gateway_busy,
@@ -448,6 +472,8 @@ pub(crate) fn status(base: &Path, config: &Config, as_json: bool) -> Result<(), 
         auto_rotate: &auto_rotate,
         profiles_enabled: profile_state.enabled,
         profiles_mapped: profile_state.mappings.len(),
+        profiles_remote_repo: profiles_remote_repo.as_deref(),
+        profiles_remote_cached,
     };
     let (data, text) = status_outputs(config, &details);
     if as_json {
