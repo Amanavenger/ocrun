@@ -30,7 +30,7 @@ fn default_max_rotations_per_hour() -> u32 {
 pub(crate) const CTL_TIMEOUT: Duration = Duration::from_secs(8);
 pub(crate) const CTL_LONG_TIMEOUT: Duration = Duration::from_secs(300);
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, ValueEnum, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, ValueEnum, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Backend {
     Warp,
@@ -38,6 +38,7 @@ pub(crate) enum Backend {
     Proxy,
     Wireguard,
     Usque,
+    Ssh,
 }
 
 impl std::fmt::Display for Backend {
@@ -48,8 +49,106 @@ impl std::fmt::Display for Backend {
             Self::Proxy => "proxy",
             Self::Wireguard => "wireguard",
             Self::Usque => "usque",
+            Self::Ssh => "ssh",
         })
     }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum FailoverTarget {
+    Warp,
+    Tor,
+    Proxy,
+    Wireguard,
+    Usque,
+    Ssh,
+    Direct,
+}
+
+impl FailoverTarget {
+    pub(crate) fn from_backend(backend: Backend) -> Self {
+        match backend {
+            Backend::Warp => Self::Warp,
+            Backend::Tor => Self::Tor,
+            Backend::Proxy => Self::Proxy,
+            Backend::Wireguard => Self::Wireguard,
+            Backend::Usque => Self::Usque,
+            Backend::Ssh => Self::Ssh,
+        }
+    }
+
+    pub(crate) fn as_backend(self) -> Option<Backend> {
+        match self {
+            Self::Warp => Some(Backend::Warp),
+            Self::Tor => Some(Backend::Tor),
+            Self::Proxy => Some(Backend::Proxy),
+            Self::Wireguard => Some(Backend::Wireguard),
+            Self::Usque => Some(Backend::Usque),
+            Self::Ssh => Some(Backend::Ssh),
+            Self::Direct => None,
+        }
+    }
+}
+
+impl std::fmt::Display for FailoverTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Warp => "warp",
+            Self::Tor => "tor",
+            Self::Proxy => "proxy",
+            Self::Wireguard => "wireguard",
+            Self::Usque => "usque",
+            Self::Ssh => "ssh",
+            Self::Direct => "direct",
+        })
+    }
+}
+
+impl std::str::FromStr for FailoverTarget {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "warp" => Ok(Self::Warp),
+            "tor" => Ok(Self::Tor),
+            "proxy" => Ok(Self::Proxy),
+            "wireguard" => Ok(Self::Wireguard),
+            "usque" => Ok(Self::Usque),
+            "ssh" => Ok(Self::Ssh),
+            "direct" => Ok(Self::Direct),
+            other => Err(format!(
+                "unknown failover target '{other}'; expected one of: warp, tor, proxy, wireguard, usque, ssh, direct"
+            )),
+        }
+    }
+}
+
+pub(crate) fn parse_failover_order(raw: &str) -> Result<Vec<FailoverTarget>, String> {
+    let mut order = Vec::new();
+    let mut seen = HashSet::new();
+    for item in raw.split(',') {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            return Err("failover order cannot contain empty entries".into());
+        }
+        let target: FailoverTarget = trimmed.parse()?;
+        if seen.insert(target) {
+            order.push(target);
+        }
+    }
+    if order.is_empty() {
+        return Err("failover order must list at least one target".into());
+    }
+    Ok(order)
+}
+
+pub(crate) fn format_failover_order(order: &[FailoverTarget]) -> String {
+    order
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -69,6 +168,14 @@ pub(crate) struct Config {
     pub(crate) warp_port: u16,
     pub(crate) usque_config: String,
     pub(crate) usque_port: u16,
+    #[serde(default)]
+    pub(crate) ssh_targets: Vec<String>,
+    #[serde(default)]
+    pub(crate) ssh_active: String,
+    #[serde(default)]
+    pub(crate) ssh_port: u16,
+    #[serde(default)]
+    pub(crate) failover_order: Vec<FailoverTarget>,
     #[serde(default)]
     pub(crate) auto_rotate: bool,
     #[serde(default = "default_max_rotations_per_hour")]
@@ -91,6 +198,10 @@ impl Default for Config {
             warp_port: 40000,
             usque_config: default_usque_config_path().to_string_lossy().into_owned(),
             usque_port: 40000,
+            ssh_targets: Vec::new(),
+            ssh_active: String::new(),
+            ssh_port: 0,
+            failover_order: Vec::new(),
             auto_rotate: false,
             max_rotations_per_hour: DEFAULT_MAX_ROTATIONS_PER_HOUR,
         }

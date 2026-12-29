@@ -60,7 +60,7 @@ pub(crate) struct CommandRoute {
     pub(crate) proxy: Option<String>,
     pub(crate) live_session: bool,
     _gateway: Option<Arc<Gateway>>,
-    _managed_usque: Option<ManagedUsque>,
+    _managed_tunnel: Option<ManagedTunnel>,
 }
 
 pub(crate) fn command_route(base: &Path, config: &Config) -> Result<CommandRoute, String> {
@@ -76,7 +76,7 @@ pub(crate) fn command_route(base: &Path, config: &Config) -> Result<CommandRoute
             proxy: Some(format!("http://127.0.0.1:{port}")),
             live_session: true,
             _gateway: None,
-            _managed_usque: None,
+            _managed_tunnel: None,
         });
     }
 
@@ -85,28 +85,23 @@ pub(crate) fn command_route(base: &Path, config: &Config) -> Result<CommandRoute
             proxy: None,
             live_session: false,
             _gateway: None,
-            _managed_usque: None,
+            _managed_tunnel: None,
         });
     }
 
-    let managed_usque = if config.backend == Backend::Usque {
-        Some(start_usque(
-            &usque_config_path(config),
-            free_loopback_port()?,
-        )?)
-    } else {
-        None
-    };
+    let managed_tunnel = start_ephemeral_tunnel(config)?;
     let mut gateway_config = config.clone();
-    if let Some(process) = managed_usque.as_ref() {
-        gateway_config.usque_port = process.port;
+    match managed_tunnel.as_ref() {
+        Some(ManagedTunnel::Usque(process)) => gateway_config.usque_port = process.port,
+        Some(ManagedTunnel::Ssh(process)) => gateway_config.ssh_port = process.port,
+        None => {}
     }
     let gateway = new_gateway(&gateway_config)?;
     Ok(CommandRoute {
         proxy: local_proxy(gateway.as_ref()),
         live_session: false,
         _gateway: gateway,
-        _managed_usque: managed_usque,
+        _managed_tunnel: managed_tunnel,
     })
 }
 

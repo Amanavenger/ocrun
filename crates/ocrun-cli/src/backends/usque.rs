@@ -72,28 +72,49 @@ impl Drop for ManagedUsque {
     }
 }
 
-pub(crate) struct RetiredUsque {
-    pub(crate) process: ManagedUsque,
+pub(crate) enum ManagedTunnel {
+    Usque(ManagedUsque),
+    Ssh(ManagedSsh),
+}
+
+impl ManagedTunnel {
+    pub(crate) fn port(&self) -> u16 {
+        match self {
+            Self::Usque(proc) => proc.port,
+            Self::Ssh(proc) => proc.port,
+        }
+    }
+
+    pub(crate) fn is_alive(&mut self) -> bool {
+        match self {
+            Self::Usque(proc) => proc.is_alive(),
+            Self::Ssh(proc) => proc.is_alive(),
+        }
+    }
+}
+
+pub(crate) struct RetiredTunnel {
+    pub(crate) process: ManagedTunnel,
     pub(crate) retired_at: Instant,
 }
 
 #[derive(Default)]
-pub(crate) struct ManagedUsqueState {
-    pub(crate) active: Option<ManagedUsque>,
-    pub(crate) retired: Vec<RetiredUsque>,
+pub(crate) struct ManagedTunnelState {
+    pub(crate) active: Option<ManagedTunnel>,
+    pub(crate) retired: Vec<RetiredTunnel>,
 }
 
-impl ManagedUsqueState {
-    pub(crate) fn new(active: Option<ManagedUsque>) -> Self {
+impl ManagedTunnelState {
+    pub(crate) fn new(active: Option<ManagedTunnel>) -> Self {
         Self {
             active,
             retired: Vec::new(),
         }
     }
 
-    pub(crate) fn retire(&mut self, mut process: ManagedUsque, retired_at: Instant) {
+    pub(crate) fn retire(&mut self, mut process: ManagedTunnel, retired_at: Instant) {
         if process.is_alive() {
-            self.retired.push(RetiredUsque {
+            self.retired.push(RetiredTunnel {
                 process,
                 retired_at,
             });
@@ -102,7 +123,7 @@ impl ManagedUsqueState {
         }
     }
 
-    pub(crate) fn drain_all(&mut self) -> Vec<ManagedUsque> {
+    pub(crate) fn drain_all(&mut self) -> Vec<ManagedTunnel> {
         let mut processes = Vec::new();
         if let Some(active) = self.active.take() {
             processes.push(active);
@@ -114,22 +135,22 @@ impl ManagedUsqueState {
     }
 }
 
-impl Drop for ManagedUsqueState {
+impl Drop for ManagedTunnelState {
     fn drop(&mut self) {
         let _ = self.drain_all();
     }
 }
 
-/// Removes retired `usque` processes that have exited, exceeded `grace`, or waited at least
-/// `min_grace` with zero active connections on old gateway generations. Returns them so callers
-/// drop (kill + reap) them outside any mutex lock.
-pub(crate) fn take_expired_retired_usque(
-    state: &mut ManagedUsqueState,
+/// Removes retired tunnel processes (`usque` or `ssh`) that have exited, exceeded `grace`, or
+/// waited at least `min_grace` with zero active connections on old gateway generations. Returns
+/// them so callers drop (kill + reap) them outside any mutex lock.
+pub(crate) fn take_expired_retired_tunnels(
+    state: &mut ManagedTunnelState,
     old_connections: usize,
     sample_time: Instant,
     grace: Duration,
     min_grace: Duration,
-) -> Vec<ManagedUsque> {
+) -> Vec<ManagedTunnel> {
     let mut keep = Vec::with_capacity(state.retired.len());
     let mut expired = Vec::new();
     for mut entry in state.retired.drain(..) {
@@ -174,17 +195,17 @@ impl Drop for RetiredUsqueReaper {
     }
 }
 
-pub(crate) fn spawn_retired_usque_reaper(
+pub(crate) fn spawn_retired_tunnel_reaper(
     gateway: Arc<Gateway>,
-    managed_usque: Arc<Mutex<ManagedUsqueState>>,
+    managed_tunnels: Arc<Mutex<ManagedTunnelState>>,
 ) -> Result<RetiredUsqueReaper, String> {
     let stop = Arc::new(StopSignal::new());
     let worker_stop = Arc::clone(&stop);
     let join = thread::Builder::new()
-        .name("ocrun-usque-reaper".into())
+        .name("ocrun-tunnel-reaper".into())
         .spawn(move || {
             while !worker_stop.wait_timeout(RETIRED_USQUE_REAP_INTERVAL) {
-                let has_retired = managed_usque
+                let has_retired = managed_tunnels
                     .lock()
                     .map(|guard| !guard.retired.is_empty())
                     .unwrap_or(false);
@@ -197,10 +218,10 @@ pub(crate) fn spawn_retired_usque_reaper(
                 } else {
                     (0, Duration::ZERO)
                 };
-                let expired = managed_usque
+                let expired = managed_tunnels
                     .lock()
                     .map(|mut guard| {
-                        take_expired_retired_usque(
+                        take_expired_retired_tunnels(
                             &mut guard,
                             old_connections,
                             sample_time,
@@ -212,17 +233,17 @@ pub(crate) fn spawn_retired_usque_reaper(
                 drop(expired);
             }
         })
-        .map_err(|e| format!("could not start retired usque reaper: {e}"))?;
+        .map_err(|e| format!("could not start retired tunnel reaper: {e}"))?;
     Ok(RetiredUsqueReaper {
         stop,
         join: Some(join),
     })
 }
 
-pub(crate) fn shutdown_managed_usque(managed_usque: &Arc<Mutex<ManagedUsqueState>>) {
+pub(crate) fn shutdown_managed_tunnels(managed_tunnels: &Arc<Mutex<ManagedTunnelState>>) {
     let deadline = Instant::now() + Duration::from_millis(500);
     loop {
-        if let Ok(mut guard) = managed_usque.try_lock() {
+        if let Ok(mut guard) = managed_tunnels.try_lock() {
             let processes = guard.drain_all();
             drop(guard);
             drop(processes);
@@ -470,7 +491,7 @@ pub(crate) fn rotate_usque(
     config: &mut Config,
     force_rotation: bool,
     live: Option<&Arc<Gateway>>,
-    managed: Option<&Arc<Mutex<ManagedUsqueState>>>,
+    managed: Option<&Arc<Mutex<ManagedTunnelState>>>,
 ) -> Result<bool, String> {
     if live.is_some() && managed.is_none() {
         return Err("live usque rotation requires ownership of its managed process".into());
@@ -716,6 +737,208 @@ pub(crate) fn rotate_usque(
     })
 }
 
+pub(crate) fn activate_usque_for_failover(
+    base: &Path,
+    config: &mut Config,
+    live: Option<&Arc<Gateway>>,
+    managed: Option<&Arc<Mutex<ManagedTunnelState>>>,
+) -> Result<(), String> {
+    if live.is_some() && managed.is_none() {
+        return Err("live usque failover requires ownership of its managed process".into());
+    }
+    let target_config = usque_config_path(config);
+    let target_parent = target_config
+        .parent()
+        .ok_or("usque config path has no parent directory")?;
+    fs::create_dir_all(target_parent)
+        .map_err(|e| format!("could not create usque config directory: {e}"))?;
+    set_private_dir(target_parent);
+    let ledger_path = base.join("egress-ledger.json");
+    let mut ledger = Ledger::load(&ledger_path);
+    let mut stats = UsqueRotationStats::default();
+    let mut visited = HashSet::new();
+    let rotation_started = Instant::now();
+
+    if target_config.exists() {
+        stats.draws += 1;
+        match start_usque(&target_config, free_loopback_port()?) {
+            Ok(candidate) => {
+                let upstream = usque_upstream(candidate.port);
+                let budget = STABLE_TRACE_BUDGET
+                    .min(USQUE_ROTATION_BUDGET.saturating_sub(rotation_started.elapsed()));
+                match verify_stable_exit_with_upstream(&upstream, budget) {
+                    Ok(stable) if warp_active(&stable.warp) => {
+                        if stable.colo.is_some() {
+                            stats.last_colo = stable.colo.clone();
+                        }
+                        visited.insert(stable.bucket.clone());
+                        if ledger
+                            .bucket_cooling_reason(&stable.bucket, now_ms())
+                            .is_none()
+                        {
+                            let mut trial = config.clone();
+                            trial.backend = Backend::Usque;
+                            trial.routing = true;
+                            trial.usque_port = candidate.port;
+                            let usage = run_probe_with_upstream(base, &trial, Some(upstream))?.0;
+                            match usage {
+                                Usage::Works => {
+                                    ledger.mark_works(&stable.bucket, now_ms());
+                                    ledger.save(&ledger_path)?;
+                                    match (live, managed) {
+                                        (Some(gateway), Some(owner)) => {
+                                            let mut children = owner
+                                                .lock()
+                                                .map_err(|_| "managed tunnel lock is poisoned")?;
+                                            config.usque_port = swap_live_usque_route(
+                                                gateway,
+                                                &mut children,
+                                                candidate,
+                                            );
+                                        }
+                                        (None, Some(owner)) => {
+                                            let mut children = owner
+                                                .lock()
+                                                .map_err(|_| "managed tunnel lock is poisoned")?;
+                                            config.usque_port = candidate.port;
+                                            children.active = Some(ManagedTunnel::Usque(candidate));
+                                        }
+                                        (None, None) => drop(candidate),
+                                        (Some(_), None) => unreachable!("checked above"),
+                                    }
+                                    return Ok(());
+                                }
+                                Usage::QuotaLimited => ledger.mark_quota(&stable.bucket, now_ms()),
+                                Usage::IpBlocked => {
+                                    ledger.mark_ip_blocked(&stable.bucket, now_ms())
+                                }
+                                Usage::Unverified => ledger.mark_seen(&stable.bucket, now_ms()),
+                                Usage::NonIpRefusal => {
+                                    return Err(
+                                        "the provider refused free usage for a non-IP reason; usque failover stopped"
+                                            .into(),
+                                    );
+                                }
+                            }
+                            ledger.save(&ledger_path)?;
+                            stats.record_probe_usage(usage);
+                        } else {
+                            stats.skipped_duplicate_or_cooling += 1;
+                        }
+                    }
+                    Ok(stable) => {
+                        stats.trace_or_start_failures += 1;
+                        stats.last_error =
+                            Some(format!("Cloudflare trace reported warp={}", stable.warp));
+                    }
+                    Err(error) => {
+                        stats.trace_or_start_failures += 1;
+                        stats.last_error = Some(error.to_string());
+                    }
+                }
+            }
+            Err(error) => {
+                stats.trace_or_start_failures += 1;
+                stats.last_error = Some(error);
+            }
+        }
+    }
+
+    let now = now_ms();
+    if let Some(until) = read_cooldown(base).filter(|until| *until > now) {
+        return Err(format!(
+            "usque rotation is cooling down until {}",
+            local_datetime(until)
+        ));
+    }
+
+    run_usque_draw_loop(&mut stats, rotation_started, |attempt, remaining| {
+        let temp_config = target_parent.join(format!(
+            ".usque-failover-{}-{attempt}.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&temp_config);
+        let _cleanup = TempFileCleanup(temp_config.clone());
+        if let Err(err) = register_usque(&temp_config) {
+            write_cooldown(base, now_ms().saturating_add(45 * 60_000_i64))?;
+            return Err(err);
+        }
+        let candidate = match start_usque(&temp_config, free_loopback_port()?) {
+            Ok(process) => process,
+            Err(err) => return Ok(UsqueDrawOutcome::TraceFailed(err)),
+        };
+        let upstream = usque_upstream(candidate.port);
+        let stable =
+            match verify_stable_exit_with_upstream(&upstream, STABLE_TRACE_BUDGET.min(remaining)) {
+                Ok(stable) if warp_active(&stable.warp) => stable,
+                Ok(stable) => {
+                    return Ok(UsqueDrawOutcome::TraceFailed(format!(
+                        "Cloudflare trace reported warp={}{}",
+                        stable.warp,
+                        format_exit_colo(stable.colo.as_deref())
+                    )));
+                }
+                Err(err) => return Ok(UsqueDrawOutcome::TraceFailed(err.to_string())),
+            };
+        let bucket = stable.bucket;
+        let colo = stable.colo;
+        if !visited.insert(bucket.clone())
+            || ledger.bucket_cooling_reason(&bucket, now_ms()).is_some()
+        {
+            return Ok(UsqueDrawOutcome::Skipped {
+                colo: colo.clone(),
+                reason: format!(
+                    "usque registration returned a previously seen or cooling IP bucket {bucket}{}",
+                    format_exit_colo(colo.as_deref())
+                ),
+            });
+        }
+        let mut trial = config.clone();
+        trial.backend = Backend::Usque;
+        trial.routing = true;
+        trial.usque_port = candidate.port;
+        let usage = run_probe_with_upstream(base, &trial, Some(upstream))?.0;
+        match usage {
+            Usage::Works => {
+                ledger.mark_works(&bucket, now_ms());
+                ledger.save(&ledger_path)?;
+                if let Some(new_port) = promote_registered_usque_candidate(
+                    base,
+                    &temp_config,
+                    &target_config,
+                    candidate,
+                    live.map(Arc::as_ref),
+                    managed.map(Arc::as_ref),
+                )? {
+                    config.usque_port = new_port;
+                }
+                return Ok(UsqueDrawOutcome::Promoted);
+            }
+            Usage::QuotaLimited => ledger.mark_quota(&bucket, now_ms()),
+            Usage::IpBlocked => ledger.mark_ip_blocked(&bucket, now_ms()),
+            Usage::Unverified => ledger.mark_seen(&bucket, now_ms()),
+            Usage::NonIpRefusal => {
+                return Err(
+                    "the provider refused free usage for a non-IP reason; usque failover stopped"
+                        .into(),
+                );
+            }
+        }
+        ledger.save(&ledger_path)?;
+        Ok(UsqueDrawOutcome::ProbeFailed {
+            usage,
+            colo: colo.clone(),
+            error: format!(
+                "new usque exit {}{} failed usage verification ({})",
+                stable.ip,
+                format_exit_colo(colo.as_deref()),
+                usage.label()
+            ),
+        })
+    })
+    .map(|_| ())
+}
+
 pub(crate) struct TempFileCleanup(PathBuf);
 pub(crate) fn promote_registered_usque_candidate(
     base: &Path,
@@ -723,7 +946,7 @@ pub(crate) fn promote_registered_usque_candidate(
     target_config: &Path,
     candidate: ManagedUsque,
     live: Option<&Gateway>,
-    managed: Option<&Mutex<ManagedUsqueState>>,
+    managed: Option<&Mutex<ManagedTunnelState>>,
 ) -> Result<Option<u16>, String> {
     if live.is_some() && managed.is_none() {
         return Err("live usque rotation requires ownership of its managed process".into());
@@ -736,7 +959,7 @@ pub(crate) fn promote_registered_usque_candidate(
     set_private_dir(parent);
     // Lock before renaming so a poisoned lock cannot overwrite target_config.
     let mut managed_guard = managed
-        .map(|owner| owner.lock().map_err(|_| "usque process lock is poisoned"))
+        .map(|owner| owner.lock().map_err(|_| "managed tunnel lock is poisoned"))
         .transpose()?;
     fs::rename(temp_config, target_config)
         .map_err(|e| format!("could not atomically install rotated usque config: {e}"))?;
@@ -747,7 +970,7 @@ pub(crate) fn promote_registered_usque_candidate(
         }
         (None, Some(children)) => {
             let port = candidate.port;
-            children.active = Some(candidate);
+            children.active = Some(ManagedTunnel::Usque(candidate));
             Some(port)
         }
         (None, None) => {
@@ -760,18 +983,34 @@ pub(crate) fn promote_registered_usque_candidate(
     Ok(promoted_port)
 }
 
-pub(crate) fn swap_live_usque_route(
+pub(crate) fn swap_live_tunnel_route(
     gateway: &Gateway,
-    managed: &mut ManagedUsqueState,
-    candidate: ManagedUsque,
+    managed: &mut ManagedTunnelState,
+    candidate: ManagedTunnel,
 ) -> u16 {
-    let port = candidate.port;
-    gateway.set_upstream(usque_upstream(port));
+    let port = candidate.port();
+    gateway.set_upstream(socks_upstream(port));
     gateway.drain_old(1_000);
     if let Some(previous) = managed.active.replace(candidate) {
         managed.retire(previous, Instant::now());
     }
     port
+}
+
+pub(crate) fn retire_active_tunnel(managed: &Arc<Mutex<ManagedTunnelState>>) {
+    if let Ok(mut guard) = managed.lock()
+        && let Some(previous) = guard.active.take()
+    {
+        guard.retire(previous, Instant::now());
+    }
+}
+
+pub(crate) fn swap_live_usque_route(
+    gateway: &Gateway,
+    managed: &mut ManagedTunnelState,
+    candidate: ManagedUsque,
+) -> u16 {
+    swap_live_tunnel_route(gateway, managed, ManagedTunnel::Usque(candidate))
 }
 
 pub(crate) fn usque_reconnect_eligible(

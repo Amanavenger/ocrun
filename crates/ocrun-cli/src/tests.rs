@@ -428,6 +428,7 @@ fn rotation_ctl_response_carries_purge_status_and_warning() {
             rotated: true,
             identity_purged: true,
             warning: Some("identity cleanup failed".into()),
+            active_failover: None,
         },
     );
     assert_eq!(response["ok"], true);
@@ -616,10 +617,10 @@ fn managed_usque_reconnect_swaps_live_route_once_before_replacing_child() {
     let old_child = Command::new("sleep").arg("30").spawn().unwrap();
     let old_pid = old_child.id();
     let candidate_child = Command::new("sleep").arg("30").spawn().unwrap();
-    let mut managed = ManagedUsqueState::new(Some(ManagedUsque {
+    let mut managed = ManagedTunnelState::new(Some(ManagedTunnel::Usque(ManagedUsque {
         child: old_child,
         port: 41000,
-    }));
+    })));
     let candidate = ManagedUsque {
         child: candidate_child,
         port: 41002,
@@ -632,9 +633,9 @@ fn managed_usque_reconnect_swaps_live_route_once_before_replacing_child() {
         gateway.upstream_redacted().as_deref(),
         Some("socks5h://127.0.0.1:41002")
     );
-    assert_eq!(managed.active.as_ref().unwrap().port, 41002);
+    assert_eq!(managed.active.as_ref().unwrap().port(), 41002);
     assert_eq!(managed.retired.len(), 1);
-    assert_eq!(managed.retired[0].process.port, 41000);
+    assert_eq!(managed.retired[0].process.port(), 41000);
     assert!(managed.retired[0].process.is_alive());
     assert!(is_process_alive(old_pid));
 
@@ -661,10 +662,12 @@ fn registered_usque_candidate_is_promoted_directly_without_respawn() {
     let old_child = Command::new("sleep").arg("30").spawn().unwrap();
     let candidate_child = Command::new("sleep").arg("30").spawn().unwrap();
     let candidate_pid = candidate_child.id();
-    let managed = Mutex::new(ManagedUsqueState::new(Some(ManagedUsque {
-        child: old_child,
-        port: 41000,
-    })));
+    let managed = Mutex::new(ManagedTunnelState::new(Some(ManagedTunnel::Usque(
+        ManagedUsque {
+            child: old_child,
+            port: 41000,
+        },
+    ))));
     let candidate = ManagedUsque {
         child: candidate_child,
         port: 41007,
@@ -686,8 +689,11 @@ fn registered_usque_candidate_is_promoted_directly_without_respawn() {
         Some("socks5h://127.0.0.1:41007")
     );
     let active = managed.lock().unwrap();
-    assert_eq!(active.active.as_ref().unwrap().port, 41007);
-    assert_eq!(active.active.as_ref().unwrap().child.id(), candidate_pid);
+    assert_eq!(active.active.as_ref().unwrap().port(), 41007);
+    match active.active.as_ref().unwrap() {
+        ManagedTunnel::Usque(proc) => assert_eq!(proc.child.id(), candidate_pid),
+        ManagedTunnel::Ssh(_) => panic!("expected usque tunnel"),
+    }
     assert_eq!(active.retired.len(), 1);
     drop(active);
     assert_eq!(fs::read_to_string(&target).unwrap(), r#"{"id":"new"}"#);
@@ -699,7 +705,7 @@ fn registered_usque_candidate_is_promoted_directly_without_respawn() {
     // Poisoned lock must not overwrite target_config.
     let temp_poison = base.join(".usque-rotation-poison.json");
     fs::write(&temp_poison, r#"{"id":"should-not-install"}"#).unwrap();
-    let poisoned = Arc::new(Mutex::new(ManagedUsqueState::default()));
+    let poisoned = Arc::new(Mutex::new(ManagedTunnelState::default()));
     let poisoned_clone = Arc::clone(&poisoned);
     let _ = thread::spawn(move || {
         let _guard = poisoned_clone.lock().unwrap();
@@ -834,7 +840,7 @@ fn routing_off_hot_switches_live_usque_gateway_to_direct() {
         Arc::clone(&stop),
         Some(Arc::clone(&gateway)),
         config.clone(),
-        Arc::new(Mutex::new(ManagedUsqueState::default())),
+        Arc::new(Mutex::new(ManagedTunnelState::default())),
     )
     .unwrap();
 
@@ -1264,7 +1270,7 @@ fn ctl_swap_advances_route_without_dropping_an_active_connection() {
         Arc::clone(&stop),
         Some(Arc::clone(&gateway)),
         Config::default(),
-        Arc::new(Mutex::new(ManagedUsqueState::default())),
+        Arc::new(Mutex::new(ManagedTunnelState::default())),
     )
     .unwrap();
     let mut client = TcpStream::connect(gateway.local_addr()).unwrap();
@@ -1974,18 +1980,18 @@ fn retired_usque_grace_retention_early_reap_and_shutdown_cleanup() {
 
     let live_old = Command::new("sleep").arg("30").spawn().unwrap();
     let live_old_pid = live_old.id();
-    let mut state = ManagedUsqueState::default();
+    let mut state = ManagedTunnelState::default();
     state.retire(
-        ManagedUsque {
+        ManagedTunnel::Usque(ManagedUsque {
             child: live_old,
             port: 42001,
-        },
+        }),
         t0,
     );
 
     // Entry retired after sample_time is retained.
     assert!(
-        take_expired_retired_usque(
+        take_expired_retired_tunnels(
             &mut state,
             0,
             t0 - Duration::from_millis(10),
@@ -1996,12 +2002,12 @@ fn retired_usque_grace_retention_early_reap_and_shutdown_cleanup() {
     );
     // Retained before min_grace even with zero old connections.
     assert!(
-        take_expired_retired_usque(&mut state, 0, t0 + Duration::from_secs(1), grace, min_grace)
+        take_expired_retired_tunnels(&mut state, 0, t0 + Duration::from_secs(1), grace, min_grace)
             .is_empty()
     );
     // Retained after min_grace while old connections remain active.
     assert!(
-        take_expired_retired_usque(
+        take_expired_retired_tunnels(
             &mut state,
             1,
             t0 + Duration::from_secs(10),
@@ -2014,7 +2020,7 @@ fn retired_usque_grace_retention_early_reap_and_shutdown_cleanup() {
 
     // Reaped early once min_grace passes and zero old connections remain.
     let reaped =
-        take_expired_retired_usque(&mut state, 0, t0 + Duration::from_secs(2), grace, min_grace);
+        take_expired_retired_tunnels(&mut state, 0, t0 + Duration::from_secs(2), grace, min_grace);
     assert_eq!(reaped.len(), 1);
     drop(reaped);
     assert!(!is_process_alive(live_old_pid));
@@ -2023,13 +2029,13 @@ fn retired_usque_grace_retention_early_reap_and_shutdown_cleanup() {
     let sticky = Command::new("sleep").arg("30").spawn().unwrap();
     let sticky_pid = sticky.id();
     state.retire(
-        ManagedUsque {
+        ManagedTunnel::Usque(ManagedUsque {
             child: sticky,
             port: 42002,
-        },
+        }),
         t0,
     );
-    let reaped = take_expired_retired_usque(&mut state, 3, t0 + grace, grace, min_grace);
+    let reaped = take_expired_retired_tunnels(&mut state, 3, t0 + grace, grace, min_grace);
     assert_eq!(reaped.len(), 1);
     drop(reaped);
     assert!(!is_process_alive(sticky_pid));
@@ -2039,25 +2045,25 @@ fn retired_usque_grace_retention_early_reap_and_shutdown_cleanup() {
     let active_pid = active.id();
     let retired = Command::new("sleep").arg("30").spawn().unwrap();
     let retired_pid = retired.id();
-    let mut shutdown_state = ManagedUsqueState::new(Some(ManagedUsque {
+    let mut shutdown_state = ManagedTunnelState::new(Some(ManagedTunnel::Usque(ManagedUsque {
         child: active,
         port: 42003,
-    }));
+    })));
     shutdown_state.retire(
-        ManagedUsque {
+        ManagedTunnel::Usque(ManagedUsque {
             child: retired,
             port: 42004,
-        },
+        }),
         t0,
     );
     let shared = Arc::new(Mutex::new(shutdown_state));
     let gateway = Arc::new(Gateway::start().unwrap());
-    let reaper = spawn_retired_usque_reaper(Arc::clone(&gateway), Arc::clone(&shared)).unwrap();
+    let reaper = spawn_retired_tunnel_reaper(Arc::clone(&gateway), Arc::clone(&shared)).unwrap();
     assert!(is_process_alive(active_pid));
     assert!(is_process_alive(retired_pid));
     gateway.shutdown();
     reaper.stop_and_join();
-    shutdown_managed_usque(&shared);
+    shutdown_managed_tunnels(&shared);
     assert!(shared.lock().unwrap().active.is_none());
     assert!(shared.lock().unwrap().retired.is_empty());
     assert!(!is_process_alive(active_pid));
@@ -2095,7 +2101,7 @@ fn auto_limit_restores_persisted_cooldown_and_backoff_across_restarts() {
     assert!(!clamped.can_trigger(t0 + Duration::from_secs(599)));
     assert!(clamped.can_trigger(t0 + Duration::from_secs(600)));
 
-    // Expired cooldown clears next_allowed while keeping failure count.
+    // Brief restart right after expiry preserves failure count while clearing next_allowed.
     let expired_snap = AutoLimitSnapshot {
         cooldown_until_ms: Some(epoch - 10_000),
         consecutive_failures: 2,
@@ -2103,7 +2109,28 @@ fn auto_limit_restores_persisted_cooldown_and_backoff_across_restarts() {
     };
     let mut expired = CooldownPolicy::from_snapshot(&expired_snap, t0, epoch);
     assert!(expired.can_trigger(t0));
+    assert_eq!(expired.consecutive_failures(), 2);
     assert_eq!(expired.record_failure(t0), Duration::from_secs(120));
+
+    // Stale expiry (> 600s) and missing cooldown reset consecutive_failures to 0.
+    let stale_snap = AutoLimitSnapshot {
+        cooldown_until_ms: Some(epoch - 600_001),
+        consecutive_failures: 4,
+        ..AutoLimitSnapshot::default()
+    };
+    let mut stale = CooldownPolicy::from_snapshot(&stale_snap, t0, epoch);
+    assert!(stale.can_trigger(t0));
+    assert_eq!(stale.consecutive_failures(), 0);
+    assert_eq!(stale.record_failure(t0), Duration::from_secs(30));
+
+    let missing_ts_snap = AutoLimitSnapshot {
+        cooldown_until_ms: None,
+        consecutive_failures: 3,
+        ..AutoLimitSnapshot::default()
+    };
+    let missing_ts = CooldownPolicy::from_snapshot(&missing_ts_snap, t0, epoch);
+    assert!(missing_ts.can_trigger(t0));
+    assert_eq!(missing_ts.consecutive_failures(), 0);
 
     // Corrupt auto-rotate.json falls back cleanly to default policy.
     let base = PathBuf::from("/tmp").join(format!("occd-{}", std::process::id()));
@@ -2225,4 +2252,399 @@ fn status_outputs_reports_exited_live_usque_process() {
     };
     let (_, text) = status_outputs(&config, &details);
     assert!(text.contains("usque process: exited (will restart on next swap/rotate)"));
+}
+
+#[test]
+fn ssh_target_parsing_validation_redaction_and_argv() {
+    let alias = parse_ssh_target("arm").unwrap();
+    assert_eq!(alias.destination, "arm");
+    assert_eq!(alias.port, None);
+    assert_eq!(alias.redacted(), "arm");
+    assert_eq!(
+        build_ssh_args(&alias, 43123),
+        vec![
+            "-N",
+            "-D",
+            "127.0.0.1:43123",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=3",
+            "-o",
+            "ConnectTimeout=10",
+            "--",
+            "arm",
+        ]
+    );
+
+    let full = parse_ssh_target("ubuntu@box.example.com:2222").unwrap();
+    assert_eq!(full.destination, "ubuntu@box.example.com");
+    assert_eq!(full.port, Some(2222));
+    assert_eq!(full.redacted(), "***@box.example.com:2222");
+    assert!(!full.redacted().contains("ubuntu"));
+    assert_eq!(
+        build_ssh_args(&full, 43124),
+        vec![
+            "-N",
+            "-D",
+            "127.0.0.1:43124",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=3",
+            "-o",
+            "ConnectTimeout=10",
+            "-p",
+            "2222",
+            "--",
+            "ubuntu@box.example.com",
+        ]
+    );
+
+    let v6_port = parse_ssh_target("ops@[2001:db8::1]:2202").unwrap();
+    assert_eq!(v6_port.destination, "ops@2001:db8::1");
+    assert_eq!(v6_port.port, Some(2202));
+    assert_eq!(v6_port.redacted(), "***@2001:db8::1:2202");
+
+    let bare_v6 = parse_ssh_target("2001:db8::5").unwrap();
+    assert_eq!(bare_v6.destination, "2001:db8::5");
+    assert_eq!(bare_v6.port, None);
+
+    for bad in [
+        "",
+        "-oProxyCommand=id",
+        "-v",
+        "user@-evil",
+        "user@host;id",
+        "host with space",
+        "host\nline",
+        "host:0",
+        "host:99999",
+        "host:abc",
+        "a@b@c",
+        "[not-v6]",
+        "[::1]:",
+        "user@",
+        "@host",
+        "..",
+    ] {
+        assert!(
+            parse_ssh_target(bad).is_err(),
+            "expected reject for {bad:?}"
+        );
+    }
+
+    // Deduplicates while preserving order.
+    let targets = parse_ssh_targets(&["arm".into(), "arm".into(), "backup:2222".into()]).unwrap();
+    assert_eq!(targets.len(), 2);
+    assert_eq!(targets[0].raw, "arm");
+    assert_eq!(targets[1].raw, "backup:2222");
+
+    // CLI parses hyphenated values into SshCommand::Set so parse_ssh_target rejects them explicitly.
+    let cli = Cli::try_parse_from(["ocrun", "ssh", "set", "-oProxyCommand=id"]).unwrap();
+    assert!(matches!(
+        cli.command,
+        Some(Commands::Ssh {
+            command: SshCommand::Set { ref hosts }
+        }) if hosts == &["-oProxyCommand=id".to_owned()]
+    ));
+    assert!(Cli::try_parse_from(["ocrun", "backend", "ssh"]).is_ok());
+    assert!(Cli::try_parse_from(["ocrun", "ssh", "clear"]).is_ok());
+    assert!(Cli::try_parse_from(["ocrun", "ssh", "show"]).is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn ssh_rotation_single_vs_multi_and_grace_retirement() {
+    let single = parse_ssh_targets(&["ubuntu@arm".into()]).unwrap();
+    assert!(ssh_rotation_candidates(&single, &single[0]).is_empty());
+    let single_err = ssh_single_host_rotation_error(&single[0]);
+    assert!(single_err.contains("only one target"));
+    assert!(single_err.contains("***@arm"));
+    assert!(!single_err.contains("ubuntu"));
+
+    let multi = parse_ssh_targets(&["a".into(), "b".into(), "c".into()]).unwrap();
+    let from_b: Vec<&str> = ssh_rotation_candidates(&multi, &multi[1])
+        .into_iter()
+        .map(|t| t.raw.as_str())
+        .collect();
+    assert_eq!(from_b, vec!["c", "a"]);
+
+    // Cross-backend swap (usque -> ssh -> usque) retires the previous live child gracefully.
+    let gateway = Gateway::start().unwrap();
+    let usque_child = Command::new("sleep").arg("30").spawn().unwrap();
+    let usque_pid = usque_child.id();
+    let ssh_child = Command::new("sleep").arg("30").spawn().unwrap();
+    let ssh_pid = ssh_child.id();
+    let mut state = ManagedTunnelState::new(Some(ManagedTunnel::Usque(ManagedUsque {
+        child: usque_child,
+        port: 44001,
+    })));
+    let ssh_port = swap_live_ssh_route(
+        &gateway,
+        &mut state,
+        ManagedSsh {
+            child: ssh_child,
+            port: 44002,
+        },
+    );
+    assert_eq!(ssh_port, 44002);
+    assert_eq!(
+        gateway.upstream_redacted().as_deref(),
+        Some("socks5h://127.0.0.1:44002")
+    );
+    assert_eq!(state.retired.len(), 1);
+    assert!(is_process_alive(usque_pid));
+    assert!(is_process_alive(ssh_pid));
+
+    let shared = Arc::new(Mutex::new(state));
+    gateway.shutdown();
+    shutdown_managed_tunnels(&shared);
+    assert!(!is_process_alive(usque_pid));
+    assert!(!is_process_alive(ssh_pid));
+
+    // Status surfaces dead ssh child and redacts username.
+    let config = Config {
+        backend: Backend::Ssh,
+        routing: true,
+        ssh_targets: vec!["ubuntu@arm:2222".into()],
+        ssh_active: "ubuntu@arm:2222".into(),
+        ..Config::default()
+    };
+    let live = json!({
+        "ok": true,
+        "port": 44005,
+        "generation": 2,
+        "connections": 0,
+        "oldConnections": 0,
+        "sshAlive": false
+    });
+    let details = StatusDetails {
+        live: Some(&live),
+        gateway_busy: false,
+        trace: None,
+        trace_colo: None,
+        trace_v4: None,
+        trace_v6: None,
+        warp_service: "",
+        warp_tunnel: "unavailable",
+        warp_proxy_owner: None,
+        usque_binary: "",
+        usque_config_exists: false,
+        tor_owner: None,
+        cooldown: None,
+        ledger_buckets: 0,
+        ledger_candidates: 0,
+        rotations_last_hour: 0,
+        max_rotations_per_hour: 30,
+        auto_rotate: &AutoLimitSnapshot::default(),
+    };
+    let (data, text) = status_outputs(&config, &details);
+    assert!(text.contains("ssh process: exited (will restart on next swap/rotate)"));
+    assert!(text.contains("***@arm:2222"));
+    assert!(!text.contains("ubuntu"));
+    assert_eq!(data["ssh"]["active"], "***@arm:2222");
+}
+
+#[test]
+fn failover_chain_parsing_skipping_direct_and_primary_persistence() {
+    // Parsing deduplicates while preserving order and rejects bad entries.
+    let order = parse_failover_order("usque, ssh, tor, direct, ssh").unwrap();
+    assert_eq!(
+        order,
+        vec![
+            FailoverTarget::Usque,
+            FailoverTarget::Ssh,
+            FailoverTarget::Tor,
+            FailoverTarget::Direct,
+        ]
+    );
+    assert_eq!(format_failover_order(&order), "usque,ssh,tor,direct");
+    assert!(parse_failover_order("").is_err());
+    assert!(parse_failover_order("usque,,direct").is_err());
+    assert!(parse_failover_order("usque,nope").is_err());
+
+    // CLI subcommands parse cleanly.
+    assert!(Cli::try_parse_from(["ocrun", "failover", "set", "usque,ssh,tor,direct"]).is_ok());
+    assert!(Cli::try_parse_from(["ocrun", "failover", "off"]).is_ok());
+    assert!(Cli::try_parse_from(["ocrun", "failover", "show"]).is_ok());
+
+    // Legacy egress.json without failoverOrder / sshTargets defaults cleanly.
+    let legacy: Config = serde_json::from_str(r#"{"backend":"usque","routing":true}"#).unwrap();
+    assert!(legacy.failover_order.is_empty());
+    assert!(legacy.ssh_targets.is_empty());
+
+    let base = std::env::temp_dir().join(format!("ocfo-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let now = now_ms();
+    write_cooldown(&base, now + 60_000).unwrap();
+
+    let config = Config {
+        backend: Backend::Proxy,
+        routing: true,
+        failover_order: vec![
+            FailoverTarget::Proxy,
+            FailoverTarget::Wireguard,
+            FailoverTarget::Usque,
+            FailoverTarget::Ssh,
+            FailoverTarget::Direct,
+        ],
+        ..Config::default()
+    };
+    let mut exhausted = std::collections::HashSet::new();
+    exhausted.insert(FailoverTarget::Proxy);
+    let mut tried = Vec::new();
+    let chosen = walk_failover_chain(&base, &config, &exhausted, now, |target| {
+        tried.push(target);
+        Ok(())
+    })
+    .unwrap();
+    // Proxy exhausted, Wireguard non-hot-swappable, Usque cooling, Ssh unconfigured => Direct.
+    assert_eq!(chosen, FailoverTarget::Direct);
+    assert_eq!(tried, vec![FailoverTarget::Direct]);
+
+    // Non-IP refusal stops failover immediately without probing later entries.
+    let mut tried_refusal = Vec::new();
+    let refusal_config = Config {
+        backend: Backend::Usque,
+        routing: true,
+        ssh_targets: vec!["arm".into()],
+        failover_order: vec![FailoverTarget::Ssh, FailoverTarget::Direct],
+        ..Config::default()
+    };
+    let err = walk_failover_chain(
+        &base,
+        &refusal_config,
+        &std::collections::HashSet::new(),
+        now,
+        |target| {
+            tried_refusal.push(target);
+            Err("the provider refused free usage for a non-IP reason; SSH failover stopped".into())
+        },
+    )
+    .unwrap_err();
+    assert!(is_non_ip_refusal_error(&err));
+    assert_eq!(tried_refusal, vec![FailoverTarget::Ssh]);
+
+    // rotate_impl_with_failover never overwrites primary backend on disk when failing over.
+    let primary_cfg = Config {
+        backend: Backend::Wireguard,
+        routing: true,
+        failover_order: vec![FailoverTarget::Wireguard, FailoverTarget::Ssh],
+        ..Config::default()
+    };
+    save_config(&base, &primary_cfg).unwrap();
+    let mut runtime_cfg = primary_cfg.clone();
+    let err = rotate_impl_with_failover(&base, &mut runtime_cfg, None, false, None, None, None)
+        .unwrap_err();
+    assert!(err.contains("failover chain exhausted"));
+    let reloaded = load_config(&base).unwrap();
+    assert_eq!(reloaded.backend, Backend::Wireguard);
+    assert!(reloaded.routing);
+
+    // Status renders active failover clearly in text and JSON.
+    let live = json!({
+        "ok": true,
+        "port": 44010,
+        "generation": 3,
+        "connections": 0,
+        "oldConnections": 0,
+        "activeFailover": "direct"
+    });
+    let details = StatusDetails {
+        live: Some(&live),
+        gateway_busy: false,
+        trace: None,
+        trace_colo: None,
+        trace_v4: None,
+        trace_v6: None,
+        warp_service: "",
+        warp_tunnel: "unavailable",
+        warp_proxy_owner: None,
+        usque_binary: "",
+        usque_config_exists: false,
+        tor_owner: None,
+        cooldown: None,
+        ledger_buckets: 0,
+        ledger_candidates: 0,
+        rotations_last_hour: 1,
+        max_rotations_per_hour: 30,
+        auto_rotate: &AutoLimitSnapshot::default(),
+    };
+    let (data, text) = status_outputs(&refusal_config, &details);
+    assert!(text.contains("backend: usque (active failover: direct)"));
+    assert!(text.contains("failover: ssh,direct"));
+    assert_eq!(data["activeFailover"], "direct");
+    assert_eq!(data["failoverOrder"], json!(["ssh", "direct"]));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn ssh_offline_routing_and_ephemeral_gateway_do_not_require_preset_ssh_port() {
+    let base = std::env::temp_dir().join(format!("ocssh-off-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+
+    let mut config = Config {
+        backend: Backend::Ssh,
+        routing: true,
+        ssh_targets: vec!["arm".into()],
+        ssh_active: "arm".into(),
+        ssh_port: 0,
+        ..Config::default()
+    };
+
+    // Offline routing on/off must not require an active ssh_port when no ctl.sock exists.
+    assert!(swap_live_route(&base, &config, None).is_ok());
+    routing(&base, &mut config, RoutingMode::Off).unwrap();
+    assert!(!config.routing);
+
+    // Ephemeral tunnel override must not eagerly call proxy_for(config) when ssh_port == 0.
+    config.routing = true;
+    let gateway = new_gateway_with_upstream(&config, Some(socks_upstream(43999)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        gateway.upstream_redacted().as_deref(),
+        Some("socks5h://127.0.0.1:43999")
+    );
+    gateway.shutdown();
+
+    // Without an override, proxy_for still rejects ssh_port == 0.
+    let err = match new_gateway_with_upstream(&config, None) {
+        Err(err) => err,
+        Ok(_) => panic!("expected ssh_port == 0 without override to fail"),
+    };
+    assert!(err.contains("SSH local SOCKS port is not active"), "{err}");
+
+    // Offline routed status trace must never fall back to a direct trace on tunnel/gateway failure.
+    let broken_ssh = Config {
+        backend: Backend::Ssh,
+        routing: true,
+        ssh_targets: Vec::new(),
+        ssh_active: String::new(),
+        ssh_port: 0,
+        ..Config::default()
+    };
+    assert_eq!(trace_status_info(&broken_ssh, None), (None, None, None));
+
+    let broken_proxy = Config {
+        backend: Backend::Proxy,
+        routing: true,
+        proxy_active: String::new(),
+        ..Config::default()
+    };
+    assert_eq!(trace_status_info(&broken_proxy, None), (None, None, None));
+
+    let _ = fs::remove_dir_all(&base);
 }

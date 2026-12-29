@@ -99,6 +99,14 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         command: ProxyCommand,
     },
+    Ssh {
+        #[command(subcommand)]
+        command: SshCommand,
+    },
+    Failover {
+        #[command(subcommand)]
+        command: FailoverCommand,
+    },
     Tor {
         #[arg(long, default_value_t = 9050)]
         port: u16,
@@ -155,6 +163,21 @@ pub(crate) enum ModelsAction {
 #[derive(Subcommand)]
 pub(crate) enum ProxyCommand {
     Set { url_or_file: String },
+}
+#[derive(Subcommand)]
+pub(crate) enum SshCommand {
+    Set {
+        #[arg(required = true, allow_hyphen_values = true)]
+        hosts: Vec<String>,
+    },
+    Clear,
+    Show,
+}
+#[derive(Subcommand)]
+pub(crate) enum FailoverCommand {
+    Set { targets: String },
+    Off,
+    Show,
 }
 #[derive(Clone, Copy, ValueEnum)]
 pub(crate) enum RoutingMode {

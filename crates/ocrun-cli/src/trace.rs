@@ -146,27 +146,27 @@ pub(crate) fn trace_status_info(
         let (v4, v6) = trace_families_using_proxy(Some(proxy), FAMILY_TRACE_BUDGET);
         return (primary, v4, v6);
     }
-    let _usque = if config.routing && config.backend == Backend::Usque {
-        let Ok(port) = free_loopback_port() else {
-            return (None, None, None);
-        };
-        let Ok(process) = start_usque(&usque_config_path(config), port) else {
-            return (None, None, None);
-        };
-        Some(process)
-    } else {
-        None
+    let Ok(_tunnel) = start_ephemeral_tunnel(config) else {
+        return (None, None, None);
     };
     let gateway = if config.routing {
-        let result = match _usque.as_ref() {
-            Some(process) => new_gateway_with_upstream(config, Some(usque_upstream(process.port))),
+        let result = match _tunnel.as_ref() {
+            Some(process) => {
+                new_gateway_with_upstream(config, Some(socks_upstream(process.port())))
+            }
             None => new_gateway(config),
         };
-        result.ok().flatten()
+        let Ok(gateway) = result else {
+            return (None, None, None);
+        };
+        gateway
     } else {
         None
     };
     let proxy = local_proxy(gateway.as_ref());
+    if config.routing && proxy.is_none() {
+        return (None, None, None);
+    }
     let primary = trace_url_using_proxy(TRACE_URL, proxy.clone(), Duration::from_secs(15), 3).ok();
     let (v4, v6) = trace_families_using_proxy(proxy, FAMILY_TRACE_BUDGET);
     (primary, v4, v6)
@@ -205,9 +205,8 @@ pub(crate) fn trace_report_info_with_budget(
     budget: Duration,
 ) -> Result<TraceInfo, String> {
     let deadline = Instant::now() + budget;
-    if config.routing && config.backend == Backend::Usque {
-        let process = start_usque(&usque_config_path(config), free_loopback_port()?)?;
-        let gateway = new_gateway_with_upstream(config, Some(usque_upstream(process.port)))?;
+    if let Some(process) = start_ephemeral_tunnel(config)? {
+        let gateway = new_gateway_with_upstream(config, Some(socks_upstream(process.port())))?;
         return trace_gateway_info(
             gateway.as_ref(),
             deadline.saturating_duration_since(Instant::now()),
@@ -345,17 +344,12 @@ pub(crate) fn verify_stable_exit(
     budget: Duration,
 ) -> Result<StableExit, StableExitError> {
     let deadline = Instant::now() + budget;
-    let _usque = if config.routing && config.backend == Backend::Usque {
-        let port = free_loopback_port().map_err(StableExitError::TraceFailed)?;
-        let process =
-            start_usque(&usque_config_path(config), port).map_err(StableExitError::TraceFailed)?;
-        Some(process)
-    } else {
-        None
-    };
+    let _tunnel = start_ephemeral_tunnel(config).map_err(StableExitError::TraceFailed)?;
     let gateway = if config.routing {
-        let result = match _usque.as_ref() {
-            Some(process) => new_gateway_with_upstream(config, Some(usque_upstream(process.port))),
+        let result = match _tunnel.as_ref() {
+            Some(process) => {
+                new_gateway_with_upstream(config, Some(socks_upstream(process.port())))
+            }
             None => new_gateway(config),
         };
         result.map_err(StableExitError::TraceFailed)?

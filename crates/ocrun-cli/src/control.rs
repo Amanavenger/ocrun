@@ -98,7 +98,7 @@ pub(crate) fn start_control(
     stop: Arc<AtomicBool>,
     gateway: Option<Arc<Gateway>>,
     config: Config,
-    managed_usque: Arc<Mutex<ManagedUsqueState>>,
+    managed_tunnels: Arc<Mutex<ManagedTunnelState>>,
 ) -> Result<thread::JoinHandle<()>, String> {
     let listener = bind_control_listener(&socket)?;
     start_control_with_listener(
@@ -107,7 +107,7 @@ pub(crate) fn start_control(
         stop,
         gateway,
         config,
-        managed_usque,
+        managed_tunnels,
         Arc::new(Mutex::new(AutoLimitSnapshot::default())),
         listener,
     )
@@ -121,7 +121,7 @@ pub(crate) fn start_control_with_listener(
     stop: Arc<AtomicBool>,
     gateway: Option<Arc<Gateway>>,
     config: Config,
-    managed_usque: Arc<Mutex<ManagedUsqueState>>,
+    managed_tunnels: Arc<Mutex<ManagedTunnelState>>,
     auto_limit: Arc<Mutex<AutoLimitSnapshot>>,
     claimed: ClaimedControlListener,
 ) -> Result<thread::JoinHandle<()>, String> {
@@ -133,6 +133,7 @@ pub(crate) fn start_control_with_listener(
     let thread = thread::Builder::new().name("ocrun-control".into()).spawn(move || {
         let _lock_file = lock_file;
         let mut live_config = config;
+        let mut active_failover: Option<FailoverTarget> = None;
         while !stop.load(Ordering::Acquire) {
             let (stream, _) = match listener.accept() {
                 Ok(accepted) => accepted,
@@ -155,6 +156,7 @@ pub(crate) fn start_control_with_listener(
                             "proxy" => Backend::Proxy,
                             "wireguard" => Backend::Wireguard,
                             "usque" => Backend::Usque,
+                            "ssh" => Backend::Ssh,
                             _ => live_config.backend,
                         };
                     }
@@ -166,24 +168,61 @@ pub(crate) fn start_control_with_listener(
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .clone();
-                        let usque_alive = (live_config.backend == Backend::Usque
+                        let effective_backend = match active_failover {
+                            Some(target) => target.as_backend(),
+                            None => Some(live_config.backend),
+                        };
+                        let usque_alive = (effective_backend == Some(Backend::Usque)
                             && live_config.routing)
                             .then(|| {
-                                managed_usque
+                                managed_tunnels
                                     .lock()
                                     .ok()
-                                    .and_then(|mut guard| {
-                                        guard.active.as_mut().map(ManagedUsque::is_alive)
+                                    .and_then(|mut guard| match guard.active.as_mut() {
+                                        Some(ManagedTunnel::Usque(proc)) => Some(proc.is_alive()),
+                                        _ => None,
                                     })
                                     .unwrap_or(false)
                             });
-                        json!({"ok":true,"backend":live_config.backend.to_string(),"routing":live_config.routing,"generation":gateway.as_ref().map_or(0, |g| g.generation()),"connections":gateway.as_ref().map_or(0, |g| g.connection_count()),"oldConnections":gateway.as_ref().map_or(0, |g| g.old_connection_count()),"port":gateway.as_ref().map(|g| g.port()),"usqueAlive":usque_alive,"autoRotate":auto_rotate})
+                        let ssh_alive = (effective_backend == Some(Backend::Ssh)
+                            && live_config.routing)
+                            .then(|| {
+                                managed_tunnels
+                                    .lock()
+                                    .ok()
+                                    .and_then(|mut guard| match guard.active.as_mut() {
+                                        Some(ManagedTunnel::Ssh(proc)) => Some(proc.is_alive()),
+                                        _ => None,
+                                    })
+                                    .unwrap_or(false)
+                            });
+                        json!({"ok":true,"backend":live_config.backend.to_string(),"routing":live_config.routing,"generation":gateway.as_ref().map_or(0, |g| g.generation()),"connections":gateway.as_ref().map_or(0, |g| g.connection_count()),"oldConnections":gateway.as_ref().map_or(0, |g| g.old_connection_count()),"port":gateway.as_ref().map(|g| g.port()),"usqueAlive":usque_alive,"sshAlive":ssh_alive,"activeFailover":active_failover,"autoRotate":auto_rotate})
                     },
                     "swap" | "swap_direct" => match gateway.as_ref() {
-                        Some(g) if method == "swap_direct" || request["upstream"].as_str() == Some("direct") || request["upstream"].is_null() => json!({"ok":true,"generation":g.set_direct()}),
+                        Some(g) if method == "swap_direct" || request["upstream"].as_str() == Some("direct") || request["upstream"].is_null() => {
+                            active_failover = None;
+                            let generation = g.set_direct();
+                            retire_active_tunnel(&managed_tunnels);
+                            json!({"ok":true,"generation":generation})
+                        }
                         Some(g) if request["upstream"].as_str() == Some("managed") && live_config.backend == Backend::Usque => {
-                            match apply_managed_usque_swap(&mut live_config, g, &managed_usque) {
-                                Ok(generation) => json!({"ok":true,"generation":generation}),
+                            match apply_managed_usque_swap(&mut live_config, g, &managed_tunnels) {
+                                Ok(generation) => {
+                                    active_failover = None;
+                                    json!({"ok":true,"generation":generation})
+                                }
+                                Err(error) => {
+                                    live_config.routing = previous_routing;
+                                    json!({"ok":false,"error":error})
+                                }
+                            }
+                        }
+                        Some(g) if request["upstream"].as_str() == Some("managed") && live_config.backend == Backend::Ssh => {
+                            match apply_managed_ssh_swap(&mut live_config, g, &managed_tunnels) {
+                                Ok(generation) => {
+                                    active_failover = None;
+                                    json!({"ok":true,"generation":generation})
+                                }
                                 Err(error) => {
                                     live_config.routing = previous_routing;
                                     json!({"ok":false,"error":error})
@@ -191,7 +230,12 @@ pub(crate) fn start_control_with_listener(
                             }
                         }
                         Some(g) => match request["upstream"].as_str().ok_or_else(|| "upstream is missing".to_owned()).and_then(ProxySpec::parse) {
-                            Ok(spec) => json!({"ok":true,"generation":g.set_upstream(spec)}),
+                            Ok(spec) => {
+                                active_failover = None;
+                                let generation = g.set_upstream(spec);
+                                retire_active_tunnel(&managed_tunnels);
+                                json!({"ok":true,"generation":generation})
+                            }
                             Err(e) => {
                                 live_config.routing = previous_routing;
                                 json!({"ok":false,"error":e})
@@ -224,19 +268,23 @@ pub(crate) fn start_control_with_listener(
                             Err(error) => json!({"ok":false,"error":error}),
                         }
                     },
-                    "rotate" => match rotate_impl(
+                    "rotate" => match rotate_impl_with_failover(
                         &base,
                         &mut live_config,
                         None,
                         request["force"].as_bool().unwrap_or(false),
                         gateway.as_ref(),
-                        Some(&managed_usque),
+                        Some(&managed_tunnels),
+                        active_failover,
                     ) {
-                        Ok(outcome) => rotation_control_response(
-                            live_config.backend,
-                            gateway.as_ref().map_or(0, |g| g.generation()),
-                            outcome,
-                        ),
+                        Ok(outcome) => {
+                            active_failover = outcome.active_failover;
+                            rotation_control_response(
+                                live_config.backend,
+                                gateway.as_ref().map_or(0, |g| g.generation()),
+                                outcome,
+                            )
+                        }
                         Err(error) => json!({"ok":false,"error":error}),
                     },
                     _ => json!({"ok":false,"error":"unknown method"}),
@@ -261,7 +309,7 @@ pub(crate) fn start_control(
     _: Arc<AtomicBool>,
     _: Option<Arc<Gateway>>,
     _: Config,
-    _: Arc<Mutex<ManagedUsqueState>>,
+    _: Arc<Mutex<ManagedTunnelState>>,
 ) -> Result<thread::JoinHandle<()>, String> {
     Err("control socket requires Unix domain sockets".into())
 }
@@ -458,7 +506,10 @@ pub(crate) fn rotate_with_force(
                 let generation = response["generation"].as_u64();
                 let purged = response["purged"].as_bool().unwrap_or(false);
                 let warning = response["warning"].as_str();
-                print_rotation_result(backend, rotated, generation);
+                let active_failover = response["activeFailover"]
+                    .as_str()
+                    .and_then(|name| name.parse::<FailoverTarget>().ok());
+                print_rotation_result_with_failover(backend, rotated, generation, active_failover);
                 print_rotation_messages(purged, warning);
                 return Ok(());
             }
@@ -466,8 +517,21 @@ pub(crate) fn rotate_with_force(
             Err(error) => return Err(error),
         }
     }
-    let outcome = rotate_impl(base, config, force_backend, force_rotation, None, None)?;
-    print_rotation_result(config.backend, outcome.rotated, None);
+    let outcome = rotate_impl_with_failover(
+        base,
+        config,
+        force_backend,
+        force_rotation,
+        None,
+        None,
+        None,
+    )?;
+    print_rotation_result_with_failover(
+        config.backend,
+        outcome.rotated,
+        None,
+        outcome.active_failover,
+    );
     print_rotation_messages(outcome.identity_purged, outcome.warning.as_deref());
     Ok(())
 }
@@ -475,22 +539,29 @@ pub(crate) fn rotate_with_force(
 fn apply_managed_usque_swap(
     live_config: &mut Config,
     gateway: &Arc<Gateway>,
-    managed_usque: &Arc<Mutex<ManagedUsqueState>>,
+    managed_tunnels: &Arc<Mutex<ManagedTunnelState>>,
 ) -> Result<u64, String> {
-    let mut guard = managed_usque
+    let mut guard = managed_tunnels
         .lock()
-        .map_err(|_| "usque process lock is poisoned".to_owned())?;
-    let reuse_port = if let Some(proc) = guard.active.as_mut() {
-        if !proc.is_alive() {
-            guard.active.take();
-            None
-        } else if usque_socks_ready(SocketAddr::from((Ipv4Addr::LOCALHOST, proc.port))) {
-            Some(proc.port)
-        } else {
+        .map_err(|_| "managed tunnel lock is poisoned".to_owned())?;
+    let reuse_port = match guard.active.as_mut() {
+        Some(ManagedTunnel::Usque(proc)) => {
+            if !proc.is_alive() {
+                guard.active.take();
+                None
+            } else if usque_socks_ready(SocketAddr::from((Ipv4Addr::LOCALHOST, proc.port))) {
+                Some(proc.port)
+            } else {
+                None
+            }
+        }
+        Some(ManagedTunnel::Ssh(proc)) => {
+            if !proc.is_alive() {
+                guard.active.take();
+            }
             None
         }
-    } else {
-        None
+        _ => None,
     };
     let port = match reuse_port {
         Some(port) => port,
@@ -508,14 +579,58 @@ fn apply_managed_usque_swap(
     })
 }
 
+fn apply_managed_ssh_swap(
+    live_config: &mut Config,
+    gateway: &Arc<Gateway>,
+    managed_tunnels: &Arc<Mutex<ManagedTunnelState>>,
+) -> Result<u64, String> {
+    let mut guard = managed_tunnels
+        .lock()
+        .map_err(|_| "managed tunnel lock is poisoned".to_owned())?;
+    let reuse_port = match guard.active.as_mut() {
+        Some(ManagedTunnel::Ssh(proc)) => {
+            if !proc.is_alive() {
+                guard.active.take();
+                None
+            } else if usque_socks_ready(SocketAddr::from((Ipv4Addr::LOCALHOST, proc.port))) {
+                Some(proc.port)
+            } else {
+                None
+            }
+        }
+        Some(ManagedTunnel::Usque(proc)) => {
+            if !proc.is_alive() {
+                guard.active.take();
+            }
+            None
+        }
+        _ => None,
+    };
+    let port = match reuse_port {
+        Some(port) => port,
+        None => {
+            let target = ssh_active_target(live_config)?;
+            let started = start_ssh(&target, free_loopback_port()?)?;
+            swap_live_ssh_route(gateway, &mut guard, started)
+        }
+    };
+    live_config.ssh_port = port;
+    live_config.routing = true;
+    Ok(if reuse_port.is_some() {
+        gateway.set_upstream(socks_upstream(port))
+    } else {
+        gateway.generation()
+    })
+}
+
 pub(crate) fn swap_live_route(
     base: &Path,
     config: &Config,
     live: Option<&Arc<Gateway>>,
 ) -> Result<(), String> {
-    if config.backend == Backend::Usque && config.routing {
+    if matches!(config.backend, Backend::Usque | Backend::Ssh) && config.routing {
         if live.is_some() {
-            // Never pick an unstarted usque port when called with only a Gateway handle.
+            // Never pick an unstarted managed tunnel port when called with only a Gateway handle.
             return Ok(());
         }
         let socket = base.join("ctl.sock");

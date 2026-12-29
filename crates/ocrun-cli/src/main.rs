@@ -41,7 +41,23 @@ pub(crate) fn print_rotation_messages(purged: bool, warning: Option<&str>) {
     }
 }
 
-pub(crate) fn print_rotation_result(backend: Backend, rotated: bool, generation: Option<u64>) {
+pub(crate) fn print_rotation_result_with_failover(
+    backend: Backend,
+    rotated: bool,
+    generation: Option<u64>,
+    active_failover: Option<FailoverTarget>,
+) {
+    if let Some(target) = active_failover {
+        if let Some(generation) = generation {
+            println!(
+                "primary {backend} exhausted; failed over to {target} (generation {generation})"
+            );
+        } else {
+            println!("primary {backend} exhausted; failover verified through {target}");
+            println!("note: primary backend remains {backend} in egress.json");
+        }
+        return;
+    }
     if backend == Backend::Usque {
         if rotated {
             if let Some(generation) = generation {
@@ -184,6 +200,87 @@ fn execute(cli: Cli) -> Result<(), String> {
             );
             Ok(())
         }
+        Commands::Ssh { command } => match command {
+            SshCommand::Set { hosts } => {
+                let targets = parse_ssh_targets(&hosts)?;
+                let previous_active = ssh_active_target(&config).ok();
+                let next_active = previous_active
+                    .filter(|prev| {
+                        targets
+                            .iter()
+                            .any(|t| t.destination == prev.destination && t.port == prev.port)
+                    })
+                    .unwrap_or_else(|| targets[0].clone());
+                config.ssh_targets = targets.iter().map(|t| t.raw.clone()).collect();
+                config.ssh_active = next_active.raw.clone();
+                config.ssh_port = 0;
+                config.backend = Backend::Ssh;
+                save_config(&base, &config)?;
+                println!(
+                    "ssh targets saved ({} host{}; active: {})",
+                    targets.len(),
+                    if targets.len() == 1 { "" } else { "s" },
+                    next_active.redacted()
+                );
+                Ok(())
+            }
+            SshCommand::Clear => {
+                config.ssh_targets.clear();
+                config.ssh_active.clear();
+                config.ssh_port = 0;
+                save_config(&base, &config)?;
+                println!("ssh targets cleared");
+                Ok(())
+            }
+            SshCommand::Show => {
+                if config.ssh_targets.is_empty() {
+                    println!("ssh targets: none configured");
+                    return Ok(());
+                }
+                let targets = parse_ssh_targets(&config.ssh_targets)?;
+                let active = ssh_active_target(&config)?;
+                println!(
+                    "ssh targets ({}): {}",
+                    targets.len(),
+                    targets
+                        .iter()
+                        .map(SshTarget::redacted)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                println!("ssh active: {}", active.redacted());
+                Ok(())
+            }
+        },
+        Commands::Failover { command } => match command {
+            FailoverCommand::Set { targets } => {
+                let order = parse_failover_order(&targets)?;
+                config.failover_order = order;
+                save_config(&base, &config)?;
+                println!(
+                    "failover order: {}",
+                    format_failover_order(&config.failover_order)
+                );
+                Ok(())
+            }
+            FailoverCommand::Off => {
+                config.failover_order.clear();
+                save_config(&base, &config)?;
+                println!("failover: off");
+                Ok(())
+            }
+            FailoverCommand::Show => {
+                if config.failover_order.is_empty() {
+                    println!("failover: off");
+                } else {
+                    println!(
+                        "failover: {}",
+                        format_failover_order(&config.failover_order)
+                    );
+                }
+                Ok(())
+            }
+        },
         Commands::Tor {
             port,
             control_port,

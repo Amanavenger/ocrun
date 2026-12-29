@@ -173,26 +173,33 @@ pub(crate) struct CooldownPolicy {
 }
 
 impl CooldownPolicy {
-    /// Restores persisted backoff state from `auto-rotate.json`. Expired cooldowns are cleared
-    /// cleanly and future cooldowns are clamped to the maximum failure backoff window so corrupt
-    /// timestamps cannot lock out rotation indefinitely.
+    /// Restores persisted backoff state from `auto-rotate.json`. Active cooldowns are clamped to
+    /// the maximum failure backoff window. Failure counts are preserved during an active cooldown
+    /// or a brief restart right after expiry (`<= max_wait`), and reset to `0` once stale or when
+    /// no cooldown timestamp is present.
     pub(crate) fn from_snapshot(
         snapshot: &AutoLimitSnapshot,
         now_instant: Instant,
         now_epoch_ms: i64,
     ) -> Self {
         let max_wait = Duration::from_secs(*AUTO_LIMIT_BACKOFF_SECS.last().unwrap_or(&600));
-        let next_allowed = snapshot
-            .cooldown_until_ms
-            .filter(|&until| until > now_epoch_ms)
-            .map(|until| {
-                let remaining_ms =
-                    (until.saturating_sub(now_epoch_ms)).min(max_wait.as_millis() as i64) as u64;
-                now_instant + Duration::from_millis(remaining_ms)
-            });
+        let max_wait_ms = max_wait.as_millis() as i64;
+        let (next_allowed, consecutive_failures) = match snapshot.cooldown_until_ms {
+            Some(until) if until > now_epoch_ms => {
+                let remaining_ms = (until.saturating_sub(now_epoch_ms)).min(max_wait_ms) as u64;
+                (
+                    Some(now_instant + Duration::from_millis(remaining_ms)),
+                    snapshot.consecutive_failures,
+                )
+            }
+            Some(until) if now_epoch_ms.saturating_sub(until) <= max_wait_ms => {
+                (None, snapshot.consecutive_failures)
+            }
+            Some(_) | None => (None, 0),
+        };
         Self {
             next_allowed,
-            consecutive_failures: snapshot.consecutive_failures,
+            consecutive_failures,
         }
     }
 

@@ -318,6 +318,12 @@ pub(crate) fn proxy_for(config: &Config) -> Result<Option<ProxySpec>, String> {
         Backend::Warp => Ok(Some(warp_upstream(warp_port(config)))),
         Backend::Wireguard => Ok(None),
         Backend::Usque => Ok(Some(usque_upstream(usque_port(config)))),
+        Backend::Ssh => {
+            if config.ssh_port == 0 {
+                return Err("SSH local SOCKS port is not active".into());
+            }
+            Ok(Some(socks_upstream(config.ssh_port)))
+        }
     }
 }
 pub(crate) fn set_proxy_env(cmd: &mut Command, local: Option<String>) {
@@ -351,7 +357,11 @@ pub(crate) fn new_gateway_with_upstream(
 ) -> Result<Option<Arc<Gateway>>, String> {
     let gateway = Arc::new(Gateway::start()?);
     if config.routing {
-        if let Some(upstream) = override_upstream.or(proxy_for(config)?) {
+        let upstream = match override_upstream {
+            Some(spec) => Some(spec),
+            None => proxy_for(config)?,
+        };
+        if let Some(upstream) = upstream {
             gateway.set_upstream(upstream);
         } else {
             gateway.set_direct();
@@ -448,23 +458,22 @@ pub(crate) fn run(base: &Path, config: &Config, direct: bool, args: RunArgs) -> 
 
     let binary = resolve_opencode()?;
     let signal_forwarding = SignalForwarding::install()?;
-    let usque_process = if !direct && config.routing && config.backend == Backend::Usque {
-        Some(start_usque(
-            &usque_config_path(config),
-            free_loopback_port()?,
-        )?)
+    let managed_tunnel = if !direct {
+        start_ephemeral_tunnel(config)?
     } else {
         None
     };
-    let managed_usque = Arc::new(Mutex::new(ManagedUsqueState::new(usque_process)));
+    let managed_tunnels = Arc::new(Mutex::new(ManagedTunnelState::new(managed_tunnel)));
     let mut gateway_config = config.clone();
-    if let Some(process) = managed_usque
+    match managed_tunnels
         .lock()
-        .map_err(|_| "usque process lock is poisoned")?
+        .map_err(|_| "managed tunnel lock is poisoned")?
         .active
         .as_ref()
     {
-        gateway_config.usque_port = process.port;
+        Some(ManagedTunnel::Usque(process)) => gateway_config.usque_port = process.port,
+        Some(ManagedTunnel::Ssh(process)) => gateway_config.ssh_port = process.port,
+        None => {}
     }
     let gateway = if direct {
         None
@@ -483,7 +492,7 @@ pub(crate) fn run(base: &Path, config: &Config, direct: bool, args: RunArgs) -> 
             Arc::clone(&ctl_stop),
             gateway.clone(),
             gateway_config.clone(),
-            Arc::clone(&managed_usque),
+            Arc::clone(&managed_tunnels),
             Arc::clone(&auto_limit_state),
             claimed_listener
                 .take()
@@ -500,15 +509,15 @@ pub(crate) fn run(base: &Path, config: &Config, direct: bool, args: RunArgs) -> 
             Arc::clone(&ctl_stop),
             gateway.clone(),
             gateway_config.clone(),
-            Arc::clone(&managed_usque),
+            Arc::clone(&managed_tunnels),
         )?)
     } else {
         None
     };
-    let retired_usque_reaper = if !direct {
+    let retired_tunnel_reaper = if !direct {
         gateway
             .as_ref()
-            .map(|g| spawn_retired_usque_reaper(Arc::clone(g), Arc::clone(&managed_usque)))
+            .map(|g| spawn_retired_tunnel_reaper(Arc::clone(g), Arc::clone(&managed_tunnels)))
             .transpose()?
     } else {
         None
@@ -565,10 +574,10 @@ pub(crate) fn run(base: &Path, config: &Config, direct: bool, args: RunArgs) -> 
             });
         let _ = rx.recv_timeout(Duration::from_secs(3));
     }
-    if let Some(reaper) = retired_usque_reaper {
+    if let Some(reaper) = retired_tunnel_reaper {
         reaper.stop_and_join();
     }
-    shutdown_managed_usque(&managed_usque);
+    shutdown_managed_tunnels(&managed_tunnels);
     drop(signal_forwarding);
     let status = status?;
     if !status.success() {

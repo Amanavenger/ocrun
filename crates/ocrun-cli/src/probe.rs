@@ -176,10 +176,8 @@ pub(crate) fn probe_binary() -> Result<PathBuf, String> {
     resolve_opencode()
 }
 pub(crate) fn run_probe(base: &Path, config: &Config) -> Result<(Usage, String), String> {
-    if config.routing && config.backend == Backend::Usque {
-        let path = usque_config_path(config);
-        let process = start_usque(&path, free_loopback_port()?)?;
-        return run_probe_with_upstream(base, config, Some(usque_upstream(process.port)));
+    if let Some(process) = start_ephemeral_tunnel(config)? {
+        return run_probe_with_upstream(base, config, Some(socks_upstream(process.port())));
     }
     run_probe_with_upstream(base, config, None)
 }
@@ -203,15 +201,12 @@ pub(crate) struct ProbeReport {
 }
 
 pub(crate) fn run_probe_report(base: &Path, config: &Config) -> Result<ProbeReport, String> {
-    let _usque = if config.routing && config.backend == Backend::Usque {
-        let path = usque_config_path(config);
-        Some(start_usque(&path, free_loopback_port()?)?)
-    } else {
-        None
-    };
+    let _tunnel = start_ephemeral_tunnel(config)?;
     let gateway = if config.routing {
-        match _usque.as_ref() {
-            Some(process) => new_gateway_with_upstream(config, Some(usque_upstream(process.port)))?,
+        match _tunnel.as_ref() {
+            Some(process) => {
+                new_gateway_with_upstream(config, Some(socks_upstream(process.port())))?
+            }
             None => new_gateway(config)?,
         }
     } else {

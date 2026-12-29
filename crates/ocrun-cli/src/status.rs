@@ -42,8 +42,14 @@ pub(crate) struct StatusDetails<'a> {
 }
 
 pub(crate) fn status_outputs(config: &Config, details: &StatusDetails<'_>) -> (Value, String) {
+    let active_failover = details
+        .live
+        .and_then(|live| live["activeFailover"].as_str())
+        .filter(|value| !value.is_empty());
     let mut data = json!({
         "backend": config.backend.to_string(),
+        "activeFailover": active_failover,
+        "failoverOrder": config.failover_order,
         "routing": config.routing,
         "activeProxy": if config.backend == Backend::Proxy { ProxySpec::parse(&config.proxy_active).ok().map(|spec| spec.redacted()) } else { None },
         "gateway": details.live.cloned().unwrap_or_else(|| {
@@ -94,13 +100,38 @@ pub(crate) fn status_outputs(config: &Config, details: &StatusDetails<'_>) -> (V
                 data["cooldownUntil"] = json!(until);
             }
         }
+        Backend::Ssh => {
+            let redacted_targets: Vec<String> = config
+                .ssh_targets
+                .iter()
+                .map(|raw| {
+                    parse_ssh_target(raw)
+                        .map(|t| t.redacted())
+                        .unwrap_or_else(|_| "invalid".into())
+                })
+                .collect();
+            let active_ssh = ssh_active_target(config).ok().map(|t| t.redacted());
+            data["ssh"] = json!({
+                "targets": redacted_targets,
+                "active": active_ssh,
+            });
+        }
         Backend::Tor | Backend::Proxy | Backend::Wireguard => {}
     }
+    let backend_line = match active_failover {
+        Some(target) => format!("backend: {} (active failover: {target})\n", config.backend),
+        None => format!("backend: {}\n", config.backend),
+    };
     let mut text = format!(
-        "backend: {}\nrouting: {}\n",
-        config.backend,
+        "{backend_line}routing: {}\n",
         if config.routing { "on" } else { "off" }
     );
+    if !config.failover_order.is_empty() {
+        text.push_str(&format!(
+            "failover: {}\n",
+            format_failover_order(&config.failover_order)
+        ));
+    }
     if config.backend == Backend::Proxy {
         let active = ProxySpec::parse(&config.proxy_active)
             .map(|spec| spec.redacted())
@@ -117,6 +148,9 @@ pub(crate) fn status_outputs(config: &Config, details: &StatusDetails<'_>) -> (V
         ));
         if live["usqueAlive"].as_bool() == Some(false) {
             text.push_str("usque process: exited (will restart on next swap/rotate)\n");
+        }
+        if live["sshAlive"].as_bool() == Some(false) {
+            text.push_str("ssh process: exited (will restart on next swap/rotate)\n");
         }
     } else if details.gateway_busy {
         text.push_str("gateway: busy (rotating)\n");
@@ -175,6 +209,20 @@ pub(crate) fn status_outputs(config: &Config, details: &StatusDetails<'_>) -> (V
             if let Some(until) = details.cooldown {
                 text.push_str(&format!("usque cooldown: until {until}\n"));
             }
+        }
+        Backend::Ssh => {
+            let active = ssh_active_target(config)
+                .map(|t| t.redacted())
+                .unwrap_or_else(|_| "none".into());
+            text.push_str(&format!(
+                "ssh: {} target{} configured (active: {active})\n",
+                config.ssh_targets.len(),
+                if config.ssh_targets.len() == 1 {
+                    ""
+                } else {
+                    "s"
+                }
+            ));
         }
         Backend::Tor | Backend::Proxy | Backend::Wireguard => {}
     }
