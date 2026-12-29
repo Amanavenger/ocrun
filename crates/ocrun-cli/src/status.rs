@@ -32,6 +32,8 @@ pub(crate) struct StatusDetails<'a> {
     pub(crate) warp_proxy_owner: Option<&'a str>,
     pub(crate) usque_binary: &'a str,
     pub(crate) usque_config_exists: bool,
+    pub(crate) wireproxy_binary: &'a str,
+    pub(crate) wireproxy_profiles: &'a [WireproxyProfile],
     pub(crate) tor_owner: Option<&'a str>,
     pub(crate) cooldown: Option<&'a str>,
     pub(crate) ledger_buckets: usize,
@@ -116,6 +118,22 @@ pub(crate) fn status_outputs(config: &Config, details: &StatusDetails<'_>) -> (V
                 "active": active_ssh,
             });
         }
+        Backend::Wireproxy => {
+            let active = if !config.wireproxy_active.is_empty() {
+                details
+                    .wireproxy_profiles
+                    .iter()
+                    .find(|p| p.name == config.wireproxy_active)
+            } else {
+                details.wireproxy_profiles.first()
+            };
+            data["wireproxy"] = json!({
+                "binary": details.wireproxy_binary,
+                "profiles": details.wireproxy_profiles.iter().map(WireproxyProfile::redacted).collect::<Vec<_>>(),
+                "active": active.map(WireproxyProfile::redacted),
+                "singleSession": config.wireproxy_single_session,
+            });
+        }
         Backend::Tor | Backend::Proxy | Backend::Wireguard => {}
     }
     let backend_line = match active_failover {
@@ -151,6 +169,9 @@ pub(crate) fn status_outputs(config: &Config, details: &StatusDetails<'_>) -> (V
         }
         if live["sshAlive"].as_bool() == Some(false) {
             text.push_str("ssh process: exited (will restart on next swap/rotate)\n");
+        }
+        if live["wireproxyAlive"].as_bool() == Some(false) {
+            text.push_str("wireproxy process: exited (will restart on next swap/rotate)\n");
         }
     } else if details.gateway_busy {
         text.push_str("gateway: busy (rotating)\n");
@@ -224,6 +245,34 @@ pub(crate) fn status_outputs(config: &Config, details: &StatusDetails<'_>) -> (V
                 }
             ));
         }
+        Backend::Wireproxy => {
+            let active = if !config.wireproxy_active.is_empty() {
+                details
+                    .wireproxy_profiles
+                    .iter()
+                    .find(|p| p.name == config.wireproxy_active)
+            } else {
+                details.wireproxy_profiles.first()
+            };
+            let active_label = active
+                .map(WireproxyProfile::redacted)
+                .unwrap_or_else(|| "none".into());
+            text.push_str(&format!(
+                "wireproxy: {} ({} profile{} configured, active: {active_label}, single-session: {})\n",
+                details.wireproxy_binary,
+                details.wireproxy_profiles.len(),
+                if details.wireproxy_profiles.len() == 1 {
+                    ""
+                } else {
+                    "s"
+                },
+                if config.wireproxy_single_session {
+                    "on"
+                } else {
+                    "off"
+                }
+            ));
+        }
         Backend::Tor | Backend::Proxy | Backend::Wireguard => {}
     }
     if let Some(owner) = details.tor_owner {
@@ -289,7 +338,7 @@ pub(crate) fn status(base: &Path, config: &Config, as_json: bool) -> Result<(), 
     let (trace_info, trace_v4, trace_v6) = if gateway_busy {
         (None, None, None)
     } else {
-        trace_status_info(config, live_proxy)
+        trace_status_info_at(base, config, live_proxy)
     };
     let trace = trace_info
         .as_ref()
@@ -322,6 +371,18 @@ pub(crate) fn status(base: &Path, config: &Config, as_json: bool) -> Result<(), 
     };
     let usque_config_exists =
         config.backend == Backend::Usque && usque_config_path(config).is_file();
+    let wireproxy_binary = if config.backend == Backend::Wireproxy {
+        resolve_wireproxy()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "not found".into())
+    } else {
+        String::new()
+    };
+    let wireproxy_profiles = if config.backend == Backend::Wireproxy {
+        list_wireproxy_profiles(base).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let cd_until = read_cooldown(base).unwrap_or(0);
     let cd = (matches!(config.backend, Backend::Warp | Backend::Usque) && cd_until > now_ms())
         .then(|| local_time(cd_until));
@@ -362,6 +423,8 @@ pub(crate) fn status(base: &Path, config: &Config, as_json: bool) -> Result<(), 
         warp_proxy_owner: warp_proxy_owner.as_deref(),
         usque_binary: &usque_binary,
         usque_config_exists,
+        wireproxy_binary: &wireproxy_binary,
+        wireproxy_profiles: &wireproxy_profiles,
         tor_owner: owner.as_deref(),
         cooldown: cd.as_deref(),
         ledger_buckets: ledger.buckets.len(),

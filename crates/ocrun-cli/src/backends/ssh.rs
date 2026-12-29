@@ -171,6 +171,18 @@ pub(crate) fn parse_ssh_targets(raw_targets: &[String]) -> Result<Vec<SshTarget>
     Ok(parsed)
 }
 
+pub(crate) fn apply_ssh_set(
+    config: &mut Config,
+    hosts: &[String],
+) -> Result<(Vec<SshTarget>, SshTarget), String> {
+    let targets = parse_ssh_targets(hosts)?;
+    let active = targets[0].clone();
+    config.ssh_targets = targets.iter().map(|t| t.raw.clone()).collect();
+    config.ssh_active = active.raw.clone();
+    config.ssh_port = 0;
+    Ok((targets, active))
+}
+
 pub(crate) fn ssh_active_target(config: &Config) -> Result<SshTarget, String> {
     let targets = parse_ssh_targets(&config.ssh_targets)?;
     if !config.ssh_active.is_empty()

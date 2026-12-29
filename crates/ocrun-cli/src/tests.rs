@@ -692,7 +692,7 @@ fn registered_usque_candidate_is_promoted_directly_without_respawn() {
     assert_eq!(active.active.as_ref().unwrap().port(), 41007);
     match active.active.as_ref().unwrap() {
         ManagedTunnel::Usque(proc) => assert_eq!(proc.child.id(), candidate_pid),
-        ManagedTunnel::Ssh(_) => panic!("expected usque tunnel"),
+        ManagedTunnel::Ssh(_) | ManagedTunnel::Wireproxy(_) => panic!("expected usque tunnel"),
     }
     assert_eq!(active.retired.len(), 1);
     drop(active);
@@ -885,6 +885,8 @@ fn busy_gateway_status_reports_rotating_instead_of_inactive() {
         warp_proxy_owner: None,
         usque_binary: "/usr/local/bin/usque",
         usque_config_exists: true,
+        wireproxy_binary: "",
+        wireproxy_profiles: &[],
         tor_owner: None,
         cooldown: None,
         ledger_buckets: 0,
@@ -932,6 +934,8 @@ fn status_outputs_redact_credentials() {
         warp_proxy_owner: None,
         usque_binary: "not found",
         usque_config_exists: false,
+        wireproxy_binary: "",
+        wireproxy_profiles: &[],
         tor_owner: None,
         cooldown: None,
         ledger_buckets: 0,
@@ -986,6 +990,8 @@ fn usque_status_shows_binary_config_warp_and_cooldown_without_warp_cli_fields() 
         warp_proxy_owner: Some("warp-cli"),
         usque_binary: "/opt/homebrew/bin/usque",
         usque_config_exists: true,
+        wireproxy_binary: "",
+        wireproxy_profiles: &[],
         tor_owner: None,
         cooldown: Some("12:34"),
         ledger_buckets: 0,
@@ -2242,6 +2248,8 @@ fn status_outputs_reports_exited_live_usque_process() {
         warp_proxy_owner: None,
         usque_binary: "/usr/local/bin/usque",
         usque_config_exists: true,
+        wireproxy_binary: "",
+        wireproxy_profiles: &[],
         tor_owner: None,
         cooldown: None,
         ledger_buckets: 0,
@@ -2439,6 +2447,8 @@ fn ssh_rotation_single_vs_multi_and_grace_retirement() {
         warp_proxy_owner: None,
         usque_binary: "",
         usque_config_exists: false,
+        wireproxy_binary: "",
+        wireproxy_profiles: &[],
         tor_owner: None,
         cooldown: None,
         ledger_buckets: 0,
@@ -2572,6 +2582,8 @@ fn failover_chain_parsing_skipping_direct_and_primary_persistence() {
         warp_proxy_owner: None,
         usque_binary: "",
         usque_config_exists: false,
+        wireproxy_binary: "",
+        wireproxy_profiles: &[],
         tor_owner: None,
         cooldown: None,
         ledger_buckets: 0,
@@ -2645,6 +2657,446 @@ fn ssh_offline_routing_and_ephemeral_gateway_do_not_require_preset_ssh_port() {
         ..Config::default()
     };
     assert_eq!(trace_status_info(&broken_proxy, None), (None, None, None));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn ssh_set_reordering_resets_active_to_first_host() {
+    let mut config = Config {
+        backend: Backend::Usque,
+        ssh_targets: vec!["arm".into()],
+        ssh_active: "arm".into(),
+        ssh_port: 44123,
+        ..Config::default()
+    };
+    let (targets, active) = apply_ssh_set(&mut config, &["altare".into(), "arm".into()]).unwrap();
+    assert_eq!(targets.len(), 2);
+    assert_eq!(active.raw, "altare");
+    assert_eq!(config.ssh_active, "altare");
+    assert_eq!(config.ssh_targets, vec!["altare", "arm"]);
+    assert_eq!(config.ssh_port, 0);
+    assert_eq!(config.backend, Backend::Usque);
+}
+
+#[cfg(unix)]
+#[test]
+fn wireproxy_profile_validation_permissions_and_redaction() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let priv_key = "c3VwZXItc2VjcmV0LXByaXZhdGUta2V5LXRlc3Q=";
+    let psk = "c3VwZXItc2VjcmV0LXByZXNoYXJlZC1rZXk=";
+    let sample_conf = format!(
+        "[Interface]\nPrivateKey = {priv_key}\nAddress = 10.14.0.2/16\n\n[Peer]\nPublicKey = cGVlci1wdWJsaWMta2V5\nPresharedKey = {psk}\nEndpoint = 198.51.100.42:51820\nAllowedIPs = 0.0.0.0/0, ::/0\n"
+    );
+
+    assert!(validate_wireproxy_profile_name("in-mum.prod.surfshark.com_wireguard_udp").is_ok());
+    assert!(validate_wireproxy_profile_name("proton_free-1").is_ok());
+    let too_long = "a".repeat(49);
+    for bad in [
+        "",
+        "-evil",
+        ".hidden",
+        "trailing.",
+        "a..b",
+        "a/b",
+        "a\\b",
+        "bad name",
+        "bad\nname",
+        "bad\rname",
+        too_long.as_str(),
+    ] {
+        assert!(
+            validate_wireproxy_profile_name(bad).is_err(),
+            "expected reject for {bad:?}"
+        );
+    }
+
+    let base = std::env::temp_dir().join(format!("ocwp-val-{}", std::process::id()));
+    let src_dir = base.join("src");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&src_dir).unwrap();
+
+    let good_a = src_dir.join("in-mum.prod.surfshark.com_wireguard_udp.conf");
+    let good_b = src_dir.join("proton-nl.conf");
+    let split = src_dir.join("split.conf");
+    let bad_txt = src_dir.join("notconf.txt");
+    fs::write(&good_a, &sample_conf).unwrap();
+    fs::write(&good_b, &sample_conf).unwrap();
+    fs::write(&split, sample_conf.replace("0.0.0.0/0, ::/0", "10.0.0.0/8")).unwrap();
+    fs::write(&bad_txt, &sample_conf).unwrap();
+
+    // Rejects leading '-', newlines, split-tunnel, non-.conf, and duplicate names.
+    assert!(import_wireproxy_profiles(&base, &["-evil.conf".into()]).is_err());
+    assert!(import_wireproxy_profiles(&base, &["foo\nbar.conf".into()]).is_err());
+    assert!(import_wireproxy_profiles(&base, &[bad_txt.to_string_lossy().into_owned()]).is_err());
+    assert!(import_wireproxy_profiles(&base, &[split.to_string_lossy().into_owned()]).is_err());
+    let dup = import_wireproxy_profiles(
+        &base,
+        &[
+            good_b.to_string_lossy().into_owned(),
+            good_b.to_string_lossy().into_owned(),
+        ],
+    )
+    .unwrap_err();
+    assert!(dup.contains("duplicate"));
+
+    // Successful import sets 0700 on directory and 0600 on copied files.
+    let imported = import_wireproxy_profiles(
+        &base,
+        &[
+            good_a.to_string_lossy().into_owned(),
+            good_b.to_string_lossy().into_owned(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(imported.len(), 2);
+    assert_eq!(
+        fs::metadata(wireproxy_dir(&base))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    for profile in &imported {
+        assert_eq!(
+            fs::metadata(&profile.path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let redacted = profile.redacted();
+        assert!(redacted.contains("198.51.100.42:51820"));
+        assert!(!redacted.contains(priv_key));
+        assert!(!redacted.contains(psk));
+    }
+
+    // Re-adding an existing profile name is rejected cleanly.
+    assert!(import_wireproxy_profiles(&base, &[good_b.to_string_lossy().into_owned()]).is_err());
+
+    // apply_wireproxy_add preserves config.backend and keeps active port when active remains.
+    let good_c = src_dir.join("surfshark-sg.conf");
+    fs::write(&good_c, &sample_conf).unwrap();
+    let mut add_cfg = Config {
+        backend: Backend::Usque,
+        wireproxy_active: "proton-nl".into(),
+        wireproxy_port: 44555,
+        ..Config::default()
+    };
+    apply_wireproxy_add(
+        &base,
+        &mut add_cfg,
+        &[good_c.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    assert_eq!(add_cfg.backend, Backend::Usque);
+    assert_eq!(add_cfg.wireproxy_active, "proton-nl");
+    assert_eq!(add_cfg.wireproxy_port, 44555);
+    remove_wireproxy_profile(&base, "surfshark-sg").unwrap();
+
+    // When wireproxy_active is empty, apply_wireproxy_add picks the first imported profile and
+    // resets wireproxy_port while still preserving config.backend.
+    let mut fresh_cfg = Config {
+        backend: Backend::Proxy,
+        wireproxy_port: 44555,
+        ..Config::default()
+    };
+    apply_wireproxy_add(
+        &base,
+        &mut fresh_cfg,
+        &[good_c.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    assert_eq!(fresh_cfg.backend, Backend::Proxy);
+    assert_eq!(fresh_cfg.wireproxy_active, "surfshark-sg");
+    assert_eq!(fresh_cfg.wireproxy_port, 0);
+    remove_wireproxy_profile(&base, "surfshark-sg").unwrap();
+
+    // Redaction verified in status text and JSON.
+    let config = Config {
+        backend: Backend::Wireproxy,
+        routing: true,
+        wireproxy_active: "proton-nl".into(),
+        wireproxy_single_session: true,
+        ..Config::default()
+    };
+    let profiles = list_wireproxy_profiles(&base).unwrap();
+    let live = json!({
+        "ok": true,
+        "port": 44500,
+        "generation": 1,
+        "connections": 0,
+        "oldConnections": 0,
+        "wireproxyAlive": false
+    });
+    let details = StatusDetails {
+        live: Some(&live),
+        gateway_busy: false,
+        trace: None,
+        trace_colo: None,
+        trace_v4: None,
+        trace_v6: None,
+        warp_service: "",
+        warp_tunnel: "unavailable",
+        warp_proxy_owner: None,
+        usque_binary: "",
+        usque_config_exists: false,
+        wireproxy_binary: "/usr/local/bin/wireproxy",
+        wireproxy_profiles: &profiles,
+        tor_owner: None,
+        cooldown: None,
+        ledger_buckets: 0,
+        ledger_candidates: 0,
+        rotations_last_hour: 0,
+        max_rotations_per_hour: 30,
+        auto_rotate: &AutoLimitSnapshot::default(),
+    };
+    let (data, text) = status_outputs(&config, &details);
+    assert!(text.contains("wireproxy process: exited (will restart on next swap/rotate)"));
+    assert!(text.contains("single-session: on"));
+    assert!(text.contains("proton-nl (198.51.100.42:51820)"));
+    assert!(!text.contains(priv_key));
+    assert!(!text.contains(psk));
+    assert!(!data.to_string().contains(priv_key));
+    assert!(!data.to_string().contains(psk));
+
+    // Remove rejects traversal/leading '-', works for valid profile; clear empties remaining.
+    assert!(remove_wireproxy_profile(&base, "../evil").is_err());
+    assert!(remove_wireproxy_profile(&base, "-evil").is_err());
+    remove_wireproxy_profile(&base, "proton-nl").unwrap();
+    assert_eq!(list_wireproxy_profiles(&base).unwrap().len(), 1);
+    assert_eq!(clear_wireproxy_profiles(&base).unwrap(), 1);
+    assert!(list_wireproxy_profiles(&base).unwrap().is_empty());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+fn wireproxy_wrapper_ini_argv_and_drop_cleanup() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = std::env::temp_dir().join(format!("ocwp-ini-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let conf = base.join("nl.conf");
+    fs::write(&conf, "[Interface]\nPrivateKey = k\n").unwrap();
+
+    let (runtime_dir, wrapper_path) = write_wireproxy_wrapper(&conf, 45123).unwrap();
+    assert_eq!(
+        fs::metadata(&runtime_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(&wrapper_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let ini = fs::read_to_string(&wrapper_path).unwrap();
+    let canonical = fs::canonicalize(&conf).unwrap();
+    assert!(ini.contains(&format!("WGConfig = {}", canonical.display())));
+    assert!(ini.contains("[Socks5]"));
+    assert!(ini.contains("BindAddress = 127.0.0.1:45123"));
+
+    let args = build_wireproxy_args(&wrapper_path).unwrap();
+    assert_eq!(args, vec!["-s", "-c", wrapper_path.to_str().unwrap()]);
+    assert!(build_wireproxy_args(Path::new("/tmp/bad\nname.conf")).is_err());
+    assert!(build_wireproxy_args(Path::new("/tmp/bad\rname.conf")).is_err());
+    assert!(render_wireproxy_ini(Path::new("/tmp/bad\nname.conf"), 45123).is_err());
+
+    let child = Command::new("sleep").arg("30").spawn().unwrap();
+    let pid = child.id();
+    let proc = ManagedWireproxy {
+        child,
+        port: 45123,
+        runtime_dir: runtime_dir.clone(),
+        wrapper_path: wrapper_path.clone(),
+    };
+    assert!(wrapper_path.exists());
+    assert!(is_process_alive(pid));
+    drop(proc);
+    assert!(!is_process_alive(pid));
+    assert!(!wrapper_path.exists());
+    assert!(!runtime_dir.exists());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+fn wireproxy_rotation_single_session_and_failover() {
+    let p_a = WireproxyProfile {
+        name: "a".into(),
+        path: PathBuf::from("/tmp/a.conf"),
+        endpoint: Some("198.51.100.1:51820".into()),
+    };
+    let p_b = WireproxyProfile {
+        name: "b".into(),
+        path: PathBuf::from("/tmp/b.conf"),
+        endpoint: Some("198.51.100.2:51820".into()),
+    };
+    let p_c = WireproxyProfile {
+        name: "c".into(),
+        path: PathBuf::from("/tmp/c.conf"),
+        endpoint: None,
+    };
+    assert!(wireproxy_rotation_candidates(std::slice::from_ref(&p_a), &p_a).is_empty());
+    let single_err = wireproxy_single_profile_rotation_error(&p_a);
+    assert!(single_err.contains("only one profile"));
+    assert!(single_err.contains("a (198.51.100.1:51820)"));
+    let profiles = [p_a, p_b.clone(), p_c];
+    let from_b: Vec<&str> = wireproxy_rotation_candidates(&profiles, &p_b)
+        .into_iter()
+        .map(|p| p.name.as_str())
+        .collect();
+    assert_eq!(from_b, vec!["c", "a"]);
+
+    let make_wp = |port: u16, tag: &str| {
+        let dir = std::env::temp_dir().join(format!("ocwp-sw-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let wrapper = dir.join("wireproxy.conf");
+        fs::write(&wrapper, "").unwrap();
+        let child = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id();
+        (
+            ManagedWireproxy {
+                child,
+                port,
+                runtime_dir: dir,
+                wrapper_path: wrapper,
+            },
+            pid,
+        )
+    };
+
+    // Multi-device mode (single_session = false): keeps old wireproxy alive in retired pool.
+    let gateway = Gateway::start().unwrap();
+    let (wp1, wp1_pid) = make_wp(45201, "m1");
+    let (wp2, wp2_pid) = make_wp(45202, "m2");
+    let mut state = ManagedTunnelState::new(Some(ManagedTunnel::Wireproxy(wp1)));
+    let (port, stopped) = swap_live_wireproxy_route(&gateway, &mut state, wp2, false);
+    assert_eq!(port, 45202);
+    assert!(stopped.is_empty());
+    assert_eq!(state.retired.len(), 1);
+    assert!(is_process_alive(wp1_pid));
+    assert!(is_process_alive(wp2_pid));
+    drop(state);
+    assert!(!is_process_alive(wp1_pid));
+    assert!(!is_process_alive(wp2_pid));
+
+    // Single-session mode (single_session = true): returns old wireproxy to drop outside lock.
+    let (wp3, wp3_pid) = make_wp(45203, "s1");
+    let (wp4, wp4_pid) = make_wp(45204, "s2");
+    let mut state = ManagedTunnelState::new(Some(ManagedTunnel::Wireproxy(wp3)));
+    let (port, stopped) = swap_live_wireproxy_route(&gateway, &mut state, wp4, true);
+    assert_eq!(port, 45204);
+    assert!(state.retired.is_empty());
+    assert_eq!(stopped.len(), 1);
+    drop(stopped);
+    assert!(!is_process_alive(wp3_pid));
+    assert!(is_process_alive(wp4_pid));
+    drop(state);
+    assert!(!is_process_alive(wp4_pid));
+
+    // Single-session mode does NOT kill a non-wireproxy tunnel (e.g., usque) prematurely.
+    let usque_child = Command::new("sleep").arg("30").spawn().unwrap();
+    let usque_pid = usque_child.id();
+    let (wp5, wp5_pid) = make_wp(45205, "u1");
+    let mut state = ManagedTunnelState::new(Some(ManagedTunnel::Usque(ManagedUsque {
+        child: usque_child,
+        port: 45200,
+    })));
+    let (_, stopped) = swap_live_wireproxy_route(&gateway, &mut state, wp5, true);
+    assert!(stopped.is_empty());
+    assert_eq!(state.retired.len(), 1);
+    assert!(is_process_alive(usque_pid));
+    assert!(is_process_alive(wp5_pid));
+    gateway.shutdown();
+    drop(state);
+    assert!(!is_process_alive(usque_pid));
+    assert!(!is_process_alive(wp5_pid));
+
+    // FailoverTarget::Wireproxy parsing, skipping unconfigured, and primary egress.json preservation.
+    let order = parse_failover_order("usque,wireproxy,ssh,direct").unwrap();
+    assert_eq!(
+        order,
+        vec![
+            FailoverTarget::Usque,
+            FailoverTarget::Wireproxy,
+            FailoverTarget::Ssh,
+            FailoverTarget::Direct,
+        ]
+    );
+    let base = std::env::temp_dir().join(format!("ocwp-fo-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let cfg = Config {
+        backend: Backend::Wireguard,
+        routing: true,
+        failover_order: vec![FailoverTarget::Wireguard, FailoverTarget::Wireproxy],
+        ..Config::default()
+    };
+    save_config(&base, &cfg).unwrap();
+    let mut runtime = cfg.clone();
+    let err =
+        rotate_impl_with_failover(&base, &mut runtime, None, false, None, None, None).unwrap_err();
+    assert!(err.contains("wireproxy skipped (not configured)"), "{err}");
+    let reloaded = load_config(&base).unwrap();
+    assert_eq!(reloaded.backend, Backend::Wireguard);
+    assert!(reloaded.routing);
+
+    // CLI parsing for wireproxy subcommands (hyphenated values flow into validators).
+    assert!(Cli::try_parse_from(["ocrun", "backend", "wireproxy"]).is_ok());
+    assert!(Cli::try_parse_from(["ocrun", "wireproxy", "add", "-evil.conf"]).is_ok());
+    assert!(Cli::try_parse_from(["ocrun", "wireproxy", "remove", "-evil"]).is_ok());
+    assert!(Cli::try_parse_from(["ocrun", "wireproxy", "clear"]).is_ok());
+    assert!(Cli::try_parse_from(["ocrun", "wireproxy", "show"]).is_ok());
+    assert!(Cli::try_parse_from(["ocrun", "wireproxy", "single-session", "on"]).is_ok());
+    assert!(Cli::try_parse_from(["ocrun", "wireproxy", "single-session", "off"]).is_ok());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn wireproxy_offline_routing_and_ephemeral_gateway_do_not_require_preset_port() {
+    let base = std::env::temp_dir().join(format!("ocwp-off-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+
+    let mut config = Config {
+        backend: Backend::Wireproxy,
+        routing: true,
+        wireproxy_active: "surfshark-in".into(),
+        wireproxy_port: 0,
+        ..Config::default()
+    };
+
+    assert!(swap_live_route(&base, &config, None).is_ok());
+    routing(&base, &mut config, RoutingMode::Off).unwrap();
+    assert!(!config.routing);
+
+    config.routing = true;
+    let gateway = new_gateway_with_upstream(&config, Some(socks_upstream(43998)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        gateway.upstream_redacted().as_deref(),
+        Some("socks5h://127.0.0.1:43998")
+    );
+    gateway.shutdown();
+
+    let err = match new_gateway_with_upstream(&config, None) {
+        Err(err) => err,
+        Ok(_) => panic!("expected wireproxy_port == 0 without override to fail"),
+    };
+    assert!(
+        err.contains("wireproxy local SOCKS port is not active"),
+        "{err}"
+    );
+
+    assert_eq!(
+        trace_status_info_at(&base, &config, None),
+        (None, None, None)
+    );
 
     let _ = fs::remove_dir_all(&base);
 }

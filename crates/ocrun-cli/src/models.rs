@@ -89,11 +89,12 @@ pub(crate) fn command_route(base: &Path, config: &Config) -> Result<CommandRoute
         });
     }
 
-    let managed_tunnel = start_ephemeral_tunnel(config)?;
+    let managed_tunnel = start_ephemeral_tunnel_at(base, config)?;
     let mut gateway_config = config.clone();
     match managed_tunnel.as_ref() {
         Some(ManagedTunnel::Usque(process)) => gateway_config.usque_port = process.port,
         Some(ManagedTunnel::Ssh(process)) => gateway_config.ssh_port = process.port,
+        Some(ManagedTunnel::Wireproxy(process)) => gateway_config.wireproxy_port = process.port,
         None => {}
     }
     let gateway = new_gateway(&gateway_config)?;

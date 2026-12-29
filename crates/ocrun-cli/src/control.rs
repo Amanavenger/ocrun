@@ -155,6 +155,7 @@ pub(crate) fn start_control_with_listener(
                             "tor" => Backend::Tor,
                             "proxy" => Backend::Proxy,
                             "wireguard" => Backend::Wireguard,
+                            "wireproxy" => Backend::Wireproxy,
                             "usque" => Backend::Usque,
                             "ssh" => Backend::Ssh,
                             _ => live_config.backend,
@@ -196,7 +197,21 @@ pub(crate) fn start_control_with_listener(
                                     })
                                     .unwrap_or(false)
                             });
-                        json!({"ok":true,"backend":live_config.backend.to_string(),"routing":live_config.routing,"generation":gateway.as_ref().map_or(0, |g| g.generation()),"connections":gateway.as_ref().map_or(0, |g| g.connection_count()),"oldConnections":gateway.as_ref().map_or(0, |g| g.old_connection_count()),"port":gateway.as_ref().map(|g| g.port()),"usqueAlive":usque_alive,"sshAlive":ssh_alive,"activeFailover":active_failover,"autoRotate":auto_rotate})
+                        let wireproxy_alive = (effective_backend == Some(Backend::Wireproxy)
+                            && live_config.routing)
+                            .then(|| {
+                                managed_tunnels
+                                    .lock()
+                                    .ok()
+                                    .and_then(|mut guard| match guard.active.as_mut() {
+                                        Some(ManagedTunnel::Wireproxy(proc)) => {
+                                            Some(proc.is_alive())
+                                        }
+                                        _ => None,
+                                    })
+                                    .unwrap_or(false)
+                            });
+                        json!({"ok":true,"backend":live_config.backend.to_string(),"routing":live_config.routing,"generation":gateway.as_ref().map_or(0, |g| g.generation()),"connections":gateway.as_ref().map_or(0, |g| g.connection_count()),"oldConnections":gateway.as_ref().map_or(0, |g| g.old_connection_count()),"port":gateway.as_ref().map(|g| g.port()),"usqueAlive":usque_alive,"sshAlive":ssh_alive,"wireproxyAlive":wireproxy_alive,"activeFailover":active_failover,"autoRotate":auto_rotate})
                     },
                     "swap" | "swap_direct" => match gateway.as_ref() {
                         Some(g) if method == "swap_direct" || request["upstream"].as_str() == Some("direct") || request["upstream"].is_null() => {
@@ -219,6 +234,18 @@ pub(crate) fn start_control_with_listener(
                         }
                         Some(g) if request["upstream"].as_str() == Some("managed") && live_config.backend == Backend::Ssh => {
                             match apply_managed_ssh_swap(&mut live_config, g, &managed_tunnels) {
+                                Ok(generation) => {
+                                    active_failover = None;
+                                    json!({"ok":true,"generation":generation})
+                                }
+                                Err(error) => {
+                                    live_config.routing = previous_routing;
+                                    json!({"ok":false,"error":error})
+                                }
+                            }
+                        }
+                        Some(g) if request["upstream"].as_str() == Some("managed") && live_config.backend == Backend::Wireproxy => {
+                            match apply_managed_wireproxy_swap(&base, &mut live_config, g, &managed_tunnels) {
                                 Ok(generation) => {
                                     active_failover = None;
                                     json!({"ok":true,"generation":generation})
@@ -604,6 +631,12 @@ fn apply_managed_ssh_swap(
             }
             None
         }
+        Some(ManagedTunnel::Wireproxy(proc)) => {
+            if !proc.is_alive() {
+                guard.active.take();
+            }
+            None
+        }
         _ => None,
     };
     let port = match reuse_port {
@@ -623,12 +656,79 @@ fn apply_managed_ssh_swap(
     })
 }
 
+fn apply_managed_wireproxy_swap(
+    base: &Path,
+    live_config: &mut Config,
+    gateway: &Arc<Gateway>,
+    managed_tunnels: &Arc<Mutex<ManagedTunnelState>>,
+) -> Result<u64, String> {
+    let reuse_port = {
+        let mut guard = managed_tunnels
+            .lock()
+            .map_err(|_| "managed tunnel lock is poisoned".to_owned())?;
+        match guard.active.as_mut() {
+            Some(ManagedTunnel::Wireproxy(proc)) => {
+                if !proc.is_alive() {
+                    guard.active.take();
+                    None
+                } else if usque_socks_ready(SocketAddr::from((Ipv4Addr::LOCALHOST, proc.port))) {
+                    Some(proc.port)
+                } else {
+                    None
+                }
+            }
+            Some(ManagedTunnel::Usque(proc)) => {
+                if !proc.is_alive() {
+                    guard.active.take();
+                }
+                None
+            }
+            Some(ManagedTunnel::Ssh(proc)) => {
+                if !proc.is_alive() {
+                    guard.active.take();
+                }
+                None
+            }
+            None => None,
+        }
+    };
+    if let Some(port) = reuse_port {
+        live_config.wireproxy_port = port;
+        live_config.routing = true;
+        return Ok(gateway.set_upstream(socks_upstream(port)));
+    }
+    if live_config.wireproxy_single_session {
+        stop_active_wireproxy_tunnels(managed_tunnels);
+    }
+    let profile = wireproxy_active_profile(base, live_config)?;
+    let started = start_wireproxy(&profile, free_loopback_port()?)?;
+    let (port, stopped) = {
+        let mut guard = managed_tunnels
+            .lock()
+            .map_err(|_| "managed tunnel lock is poisoned".to_owned())?;
+        swap_live_wireproxy_route(
+            gateway,
+            &mut guard,
+            started,
+            live_config.wireproxy_single_session,
+        )
+    };
+    drop(stopped);
+    live_config.wireproxy_port = port;
+    live_config.routing = true;
+    Ok(gateway.generation())
+}
+
 pub(crate) fn swap_live_route(
     base: &Path,
     config: &Config,
     live: Option<&Arc<Gateway>>,
 ) -> Result<(), String> {
-    if matches!(config.backend, Backend::Usque | Backend::Ssh) && config.routing {
+    if matches!(
+        config.backend,
+        Backend::Usque | Backend::Ssh | Backend::Wireproxy
+    ) && config.routing
+    {
         if live.is_some() {
             // Never pick an unstarted managed tunnel port when called with only a Gateway handle.
             return Ok(());

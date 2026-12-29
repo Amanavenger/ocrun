@@ -202,19 +202,7 @@ fn execute(cli: Cli) -> Result<(), String> {
         }
         Commands::Ssh { command } => match command {
             SshCommand::Set { hosts } => {
-                let targets = parse_ssh_targets(&hosts)?;
-                let previous_active = ssh_active_target(&config).ok();
-                let next_active = previous_active
-                    .filter(|prev| {
-                        targets
-                            .iter()
-                            .any(|t| t.destination == prev.destination && t.port == prev.port)
-                    })
-                    .unwrap_or_else(|| targets[0].clone());
-                config.ssh_targets = targets.iter().map(|t| t.raw.clone()).collect();
-                config.ssh_active = next_active.raw.clone();
-                config.ssh_port = 0;
-                config.backend = Backend::Ssh;
+                let (targets, next_active) = apply_ssh_set(&mut config, &hosts)?;
                 save_config(&base, &config)?;
                 println!(
                     "ssh targets saved ({} host{}; active: {})",
@@ -249,6 +237,85 @@ fn execute(cli: Cli) -> Result<(), String> {
                         .join(", ")
                 );
                 println!("ssh active: {}", active.redacted());
+                Ok(())
+            }
+        },
+        Commands::Wireproxy { command } => match command {
+            WireproxyCommand::Add { paths } => {
+                let imported = apply_wireproxy_add(&base, &mut config, &paths)?;
+                save_config(&base, &config)?;
+                println!(
+                    "wireproxy profile{} added ({}): {}",
+                    if imported.len() == 1 { "" } else { "s" },
+                    imported.len(),
+                    imported
+                        .iter()
+                        .map(WireproxyProfile::redacted)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                Ok(())
+            }
+            WireproxyCommand::Remove { name } => {
+                remove_wireproxy_profile(&base, &name)?;
+                if config.wireproxy_active == name {
+                    let remaining = list_wireproxy_profiles(&base)?;
+                    config.wireproxy_active = remaining
+                        .first()
+                        .map(|p| p.name.clone())
+                        .unwrap_or_default();
+                    config.wireproxy_port = 0;
+                }
+                save_config(&base, &config)?;
+                println!("wireproxy profile removed: {name}");
+                Ok(())
+            }
+            WireproxyCommand::Clear => {
+                let removed = clear_wireproxy_profiles(&base)?;
+                config.wireproxy_active.clear();
+                config.wireproxy_port = 0;
+                save_config(&base, &config)?;
+                println!("wireproxy profiles cleared ({removed} removed)");
+                Ok(())
+            }
+            WireproxyCommand::Show => {
+                let profiles = list_wireproxy_profiles(&base)?;
+                if profiles.is_empty() {
+                    println!("wireproxy profiles: none configured");
+                } else {
+                    let active = wireproxy_active_profile(&base, &config)?;
+                    println!(
+                        "wireproxy profiles ({}): {}",
+                        profiles.len(),
+                        profiles
+                            .iter()
+                            .map(WireproxyProfile::redacted)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                    println!("wireproxy active: {}", active.redacted());
+                }
+                println!(
+                    "wireproxy single-session: {}",
+                    if config.wireproxy_single_session {
+                        "on"
+                    } else {
+                        "off"
+                    }
+                );
+                Ok(())
+            }
+            WireproxyCommand::SingleSession { mode } => {
+                config.wireproxy_single_session = matches!(mode, RoutingMode::On);
+                save_config(&base, &config)?;
+                println!(
+                    "wireproxy single-session: {}",
+                    if config.wireproxy_single_session {
+                        "on"
+                    } else {
+                        "off"
+                    }
+                );
                 Ok(())
             }
         },

@@ -12,12 +12,14 @@ pub(crate) mod tor;
 pub(crate) mod usque;
 pub(crate) mod warp;
 pub(crate) mod wireguard;
+pub(crate) mod wireproxy;
 pub(crate) use proxy::*;
 pub(crate) use ssh::*;
 pub(crate) use tor::*;
 pub(crate) use usque::*;
 pub(crate) use warp::*;
 pub(crate) use wireguard::*;
+pub(crate) use wireproxy::*;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RotationOutcome {
     pub(crate) rotated: bool,
@@ -43,6 +45,13 @@ pub(crate) fn rotation_control_response(
 }
 
 pub(crate) fn start_ephemeral_tunnel(config: &Config) -> Result<Option<ManagedTunnel>, String> {
+    start_ephemeral_tunnel_at(&base_dir()?, config)
+}
+
+pub(crate) fn start_ephemeral_tunnel_at(
+    base: &Path,
+    config: &Config,
+) -> Result<Option<ManagedTunnel>, String> {
     if !config.routing {
         return Ok(None);
     }
@@ -53,6 +62,11 @@ pub(crate) fn start_ephemeral_tunnel(config: &Config) -> Result<Option<ManagedTu
             let target = ssh_active_target(config)?;
             start_ssh(&target, free_loopback_port()?).map(|proc| Some(ManagedTunnel::Ssh(proc)))
         }
+        Backend::Wireproxy => {
+            let profile = wireproxy_active_profile(base, config)?;
+            start_wireproxy(&profile, free_loopback_port()?)
+                .map(|proc| Some(ManagedTunnel::Wireproxy(proc)))
+        }
         _ => Ok(None),
     }
 }
@@ -61,7 +75,11 @@ pub(crate) fn is_non_ip_refusal_error(error: &str) -> bool {
     error.contains("non-IP reason")
 }
 
-pub(crate) fn failover_target_configured(config: &Config, target: FailoverTarget) -> bool {
+pub(crate) fn failover_target_configured(
+    base: &Path,
+    config: &Config,
+    target: FailoverTarget,
+) -> bool {
     match target {
         FailoverTarget::Direct => true,
         FailoverTarget::Usque => resolve_usque().is_ok(),
@@ -70,6 +88,10 @@ pub(crate) fn failover_target_configured(config: &Config, target: FailoverTarget
         FailoverTarget::Tor => config.tor_port != 0 && config.tor_socks_port != 0,
         FailoverTarget::Warp => resolve_warp_cli().is_ok(),
         FailoverTarget::Wireguard => !config.wireguard_conf.is_empty(),
+        FailoverTarget::Wireproxy => {
+            resolve_wireproxy().is_ok()
+                && list_wireproxy_profiles(base).is_ok_and(|profiles| !profiles.is_empty())
+        }
     }
 }
 
@@ -91,7 +113,7 @@ pub(crate) fn should_skip_failover_target(
     if target == FailoverTarget::Wireguard {
         return Some("full-tunnel backend cannot hot-swap behind gateway");
     }
-    if !failover_target_configured(config, target) {
+    if !failover_target_configured(base, config, target) {
         return Some("not configured");
     }
     if failover_target_cooling(base, target, now) {
@@ -174,6 +196,12 @@ fn try_failover_target(
             trial.backend = Backend::Ssh;
             trial.routing = true;
             activate_ssh_for_failover(base, &mut trial, live, managed_tunnels)
+        }
+        FailoverTarget::Wireproxy => {
+            let mut trial = config.clone();
+            trial.backend = Backend::Wireproxy;
+            trial.routing = true;
+            activate_wireproxy_for_failover(base, &mut trial, live, managed_tunnels)
         }
         FailoverTarget::Proxy => {
             let mut trial = config.clone();
@@ -301,6 +329,7 @@ pub(crate) fn rotate_impl_with_failover(
         Backend::Warp => rotate_warp(base, config, force_rotation),
         Backend::Usque => rotate_usque(base, config, force_rotation, live, managed_tunnels),
         Backend::Ssh => rotate_ssh(base, config, force_rotation, live, managed_tunnels),
+        Backend::Wireproxy => rotate_wireproxy(base, config, force_rotation, live, managed_tunnels),
         Backend::Wireguard => Err(wireguard::rotation_error()),
     };
     let (changed, active_failover) = match primary_result {

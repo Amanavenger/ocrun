@@ -75,6 +75,7 @@ impl Drop for ManagedUsque {
 pub(crate) enum ManagedTunnel {
     Usque(ManagedUsque),
     Ssh(ManagedSsh),
+    Wireproxy(ManagedWireproxy),
 }
 
 impl ManagedTunnel {
@@ -82,6 +83,7 @@ impl ManagedTunnel {
         match self {
             Self::Usque(proc) => proc.port,
             Self::Ssh(proc) => proc.port,
+            Self::Wireproxy(proc) => proc.port,
         }
     }
 
@@ -89,6 +91,7 @@ impl ManagedTunnel {
         match self {
             Self::Usque(proc) => proc.is_alive(),
             Self::Ssh(proc) => proc.is_alive(),
+            Self::Wireproxy(proc) => proc.is_alive(),
         }
     }
 }
@@ -995,6 +998,56 @@ pub(crate) fn swap_live_tunnel_route(
         managed.retire(previous, Instant::now());
     }
     port
+}
+
+pub(crate) fn take_wireproxy_tunnels(state: &mut ManagedTunnelState) -> Vec<ManagedTunnel> {
+    let mut stopped = Vec::new();
+    if matches!(state.active, Some(ManagedTunnel::Wireproxy(_)))
+        && let Some(active) = state.active.take()
+    {
+        stopped.push(active);
+    }
+    let mut keep = Vec::with_capacity(state.retired.len());
+    for entry in state.retired.drain(..) {
+        if matches!(entry.process, ManagedTunnel::Wireproxy(_)) {
+            stopped.push(entry.process);
+        } else {
+            keep.push(entry);
+        }
+    }
+    state.retired = keep;
+    stopped
+}
+
+pub(crate) fn stop_active_wireproxy_tunnels(managed: &Arc<Mutex<ManagedTunnelState>>) {
+    let stopped = managed
+        .lock()
+        .map(|mut guard| take_wireproxy_tunnels(&mut guard))
+        .unwrap_or_default();
+    drop(stopped);
+}
+
+pub(crate) fn swap_live_wireproxy_route(
+    gateway: &Gateway,
+    managed: &mut ManagedTunnelState,
+    candidate: ManagedWireproxy,
+    single_session: bool,
+) -> (u16, Vec<ManagedTunnel>) {
+    if single_session {
+        let port = candidate.port;
+        let stopped = take_wireproxy_tunnels(managed);
+        gateway.set_upstream(socks_upstream(port));
+        gateway.drain_old(1_000);
+        if let Some(previous) = managed.active.replace(ManagedTunnel::Wireproxy(candidate)) {
+            managed.retire(previous, Instant::now());
+        }
+        (port, stopped)
+    } else {
+        (
+            swap_live_tunnel_route(gateway, managed, ManagedTunnel::Wireproxy(candidate)),
+            Vec::new(),
+        )
+    }
 }
 
 pub(crate) fn retire_active_tunnel(managed: &Arc<Mutex<ManagedTunnelState>>) {

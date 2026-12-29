@@ -136,7 +136,17 @@ pub(crate) fn trace_families_using_proxy(
     (v4.join().ok().flatten(), v6.join().ok().flatten())
 }
 
+#[cfg(test)]
 pub(crate) fn trace_status_info(
+    config: &Config,
+    live_proxy: Option<String>,
+) -> (Option<TraceInfo>, Option<TraceInfo>, Option<TraceInfo>) {
+    let base = base_dir().unwrap_or_default();
+    trace_status_info_at(&base, config, live_proxy)
+}
+
+pub(crate) fn trace_status_info_at(
+    base: &Path,
     config: &Config,
     live_proxy: Option<String>,
 ) -> (Option<TraceInfo>, Option<TraceInfo>, Option<TraceInfo>) {
@@ -146,7 +156,7 @@ pub(crate) fn trace_status_info(
         let (v4, v6) = trace_families_using_proxy(Some(proxy), FAMILY_TRACE_BUDGET);
         return (primary, v4, v6);
     }
-    let Ok(_tunnel) = start_ephemeral_tunnel(config) else {
+    let Ok(_tunnel) = start_ephemeral_tunnel_at(base, config) else {
         return (None, None, None);
     };
     let gateway = if config.routing {

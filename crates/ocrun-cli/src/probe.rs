@@ -176,7 +176,7 @@ pub(crate) fn probe_binary() -> Result<PathBuf, String> {
     resolve_opencode()
 }
 pub(crate) fn run_probe(base: &Path, config: &Config) -> Result<(Usage, String), String> {
-    if let Some(process) = start_ephemeral_tunnel(config)? {
+    if let Some(process) = start_ephemeral_tunnel_at(base, config)? {
         return run_probe_with_upstream(base, config, Some(socks_upstream(process.port())));
     }
     run_probe_with_upstream(base, config, None)
@@ -201,7 +201,7 @@ pub(crate) struct ProbeReport {
 }
 
 pub(crate) fn run_probe_report(base: &Path, config: &Config) -> Result<ProbeReport, String> {
-    let _tunnel = start_ephemeral_tunnel(config)?;
+    let _tunnel = start_ephemeral_tunnel_at(base, config)?;
     let gateway = if config.routing {
         match _tunnel.as_ref() {
             Some(process) => {

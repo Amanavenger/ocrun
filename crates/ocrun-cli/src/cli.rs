@@ -103,6 +103,10 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         command: SshCommand,
     },
+    Wireproxy {
+        #[command(subcommand)]
+        command: WireproxyCommand,
+    },
     Failover {
         #[command(subcommand)]
         command: FailoverCommand,
@@ -172,6 +176,22 @@ pub(crate) enum SshCommand {
     },
     Clear,
     Show,
+}
+#[derive(Subcommand)]
+pub(crate) enum WireproxyCommand {
+    Add {
+        #[arg(required = true, allow_hyphen_values = true)]
+        paths: Vec<String>,
+    },
+    Remove {
+        #[arg(allow_hyphen_values = true)]
+        name: String,
+    },
+    Clear,
+    Show,
+    SingleSession {
+        mode: RoutingMode,
+    },
 }
 #[derive(Subcommand)]
 pub(crate) enum FailoverCommand {

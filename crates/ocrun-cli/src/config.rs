@@ -37,6 +37,7 @@ pub(crate) enum Backend {
     Tor,
     Proxy,
     Wireguard,
+    Wireproxy,
     Usque,
     Ssh,
 }
@@ -48,6 +49,7 @@ impl std::fmt::Display for Backend {
             Self::Tor => "tor",
             Self::Proxy => "proxy",
             Self::Wireguard => "wireguard",
+            Self::Wireproxy => "wireproxy",
             Self::Usque => "usque",
             Self::Ssh => "ssh",
         })
@@ -61,6 +63,7 @@ pub(crate) enum FailoverTarget {
     Tor,
     Proxy,
     Wireguard,
+    Wireproxy,
     Usque,
     Ssh,
     Direct,
@@ -73,6 +76,7 @@ impl FailoverTarget {
             Backend::Tor => Self::Tor,
             Backend::Proxy => Self::Proxy,
             Backend::Wireguard => Self::Wireguard,
+            Backend::Wireproxy => Self::Wireproxy,
             Backend::Usque => Self::Usque,
             Backend::Ssh => Self::Ssh,
         }
@@ -84,6 +88,7 @@ impl FailoverTarget {
             Self::Tor => Some(Backend::Tor),
             Self::Proxy => Some(Backend::Proxy),
             Self::Wireguard => Some(Backend::Wireguard),
+            Self::Wireproxy => Some(Backend::Wireproxy),
             Self::Usque => Some(Backend::Usque),
             Self::Ssh => Some(Backend::Ssh),
             Self::Direct => None,
@@ -98,6 +103,7 @@ impl std::fmt::Display for FailoverTarget {
             Self::Tor => "tor",
             Self::Proxy => "proxy",
             Self::Wireguard => "wireguard",
+            Self::Wireproxy => "wireproxy",
             Self::Usque => "usque",
             Self::Ssh => "ssh",
             Self::Direct => "direct",
@@ -114,11 +120,12 @@ impl std::str::FromStr for FailoverTarget {
             "tor" => Ok(Self::Tor),
             "proxy" => Ok(Self::Proxy),
             "wireguard" => Ok(Self::Wireguard),
+            "wireproxy" => Ok(Self::Wireproxy),
             "usque" => Ok(Self::Usque),
             "ssh" => Ok(Self::Ssh),
             "direct" => Ok(Self::Direct),
             other => Err(format!(
-                "unknown failover target '{other}'; expected one of: warp, tor, proxy, wireguard, usque, ssh, direct"
+                "unknown failover target '{other}'; expected one of: warp, tor, proxy, wireguard, wireproxy, usque, ssh, direct"
             )),
         }
     }
@@ -175,6 +182,12 @@ pub(crate) struct Config {
     #[serde(default)]
     pub(crate) ssh_port: u16,
     #[serde(default)]
+    pub(crate) wireproxy_active: String,
+    #[serde(default)]
+    pub(crate) wireproxy_port: u16,
+    #[serde(default)]
+    pub(crate) wireproxy_single_session: bool,
+    #[serde(default)]
     pub(crate) failover_order: Vec<FailoverTarget>,
     #[serde(default)]
     pub(crate) auto_rotate: bool,
@@ -201,6 +214,9 @@ impl Default for Config {
             ssh_targets: Vec::new(),
             ssh_active: String::new(),
             ssh_port: 0,
+            wireproxy_active: String::new(),
+            wireproxy_port: 0,
+            wireproxy_single_session: false,
             failover_order: Vec::new(),
             auto_rotate: false,
             max_rotations_per_hour: DEFAULT_MAX_ROTATIONS_PER_HOUR,

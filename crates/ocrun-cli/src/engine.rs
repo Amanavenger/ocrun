@@ -324,6 +324,12 @@ pub(crate) fn proxy_for(config: &Config) -> Result<Option<ProxySpec>, String> {
             }
             Ok(Some(socks_upstream(config.ssh_port)))
         }
+        Backend::Wireproxy => {
+            if config.wireproxy_port == 0 {
+                return Err("wireproxy local SOCKS port is not active".into());
+            }
+            Ok(Some(socks_upstream(config.wireproxy_port)))
+        }
     }
 }
 pub(crate) fn set_proxy_env(cmd: &mut Command, local: Option<String>) {
@@ -459,7 +465,7 @@ pub(crate) fn run(base: &Path, config: &Config, direct: bool, args: RunArgs) -> 
     let binary = resolve_opencode()?;
     let signal_forwarding = SignalForwarding::install()?;
     let managed_tunnel = if !direct {
-        start_ephemeral_tunnel(config)?
+        start_ephemeral_tunnel_at(base, config)?
     } else {
         None
     };
@@ -473,6 +479,7 @@ pub(crate) fn run(base: &Path, config: &Config, direct: bool, args: RunArgs) -> 
     {
         Some(ManagedTunnel::Usque(process)) => gateway_config.usque_port = process.port,
         Some(ManagedTunnel::Ssh(process)) => gateway_config.ssh_port = process.port,
+        Some(ManagedTunnel::Wireproxy(process)) => gateway_config.wireproxy_port = process.port,
         None => {}
     }
     let gateway = if direct {
