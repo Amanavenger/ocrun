@@ -2,7 +2,7 @@
 
 `ocrun` is a macOS and Linux CLI wrapper for a system-installed OpenCode v2 CLI. It isolates OpenCode's configuration, data, state, and cache under `~/.local/share/ocrun/engine/` by setting the `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, and `XDG_CACHE_HOME` environment variables. Set `OCRUN_HOME` to choose another private state root.
 
-When routing is enabled, `ocrun` sends OpenCode traffic through a local gateway using the selected backend. The backend is selected with `ocrun backend` and routing is enabled or disabled with `ocrun routing on|off`. `ocrun run` owns the gateway and any session-scoped `usque` SOCKS child and cleans them up when the session exits. `ocrun --direct run -- ...` bypasses the gateway for that session. OpenCode's managed service port is persisted under the isolated XDG config and automatically moved to an available loopback port other than the system default `49374`, allowing `ocrun` to coexist with a separately running system OpenCode service.
+When routing is enabled, `ocrun` sends OpenCode traffic through a local gateway using the selected backend. The backend is selected with `ocrun backend` and routing is enabled or disabled with `ocrun routing on|off`. `ocrun run` owns the gateway and any session-scoped managed tunnel child (`usque`, `ssh`, or `wireproxy`), retiring replaced live tunnels through a grace-period reaper (up to 30 seconds, or early once old-generation connections reach `0` after a 2-second minimum) and killing/reaping all active and retired children on exit. `ocrun --direct run -- ...` bypasses the gateway for that session. OpenCode's managed service port is persisted under the isolated XDG config and automatically moved to an available loopback port other than the system default `49374`, allowing `ocrun` to coexist with a separately running system OpenCode service.
 
 During a normal running session, a private Unix-domain control socket named `ctl.sock` is created under the `ocrun` state root. CLI commands use it for live status, probes, rotation, and upstream swaps without restarting OpenCode. The socket is removed when the session exits; it is not available outside a running session.
 
@@ -14,11 +14,13 @@ The CLI supports macOS and Linux. The WARP backend and `ocrun repair` are macOS-
 
 - **WARP** — route through an existing Cloudflare WARP installation (macOS only).
 - **Usque** — start `usque l4-socks` only for the active session; set `OCRUN_USQUE_BIN` to select its executable when it is not on `PATH` or in a standard install location.
+- **SSH** — spawn system OpenSSH directly (argv-only, no shell) as a loopback `ssh -D` SOCKS5 tunnel (`-N`, `-D 127.0.0.1:<port>`, `-o BatchMode=yes`, `-o ExitOnForwardFailure=yes`, `-o ServerAliveInterval=15`, `-o ServerAliveCountMax=3`, `-o ConnectTimeout=10`, optional `-p <port>`, `-- <destination>`). Set `OCRUN_SSH_BIN` to override `ssh` lookup (`PATH`, then `/usr/bin/ssh`).
+- **Wireproxy** — run standard full-tunnel WireGuard `.conf` files rootlessly in userspace over loopback SOCKS5 (no `sudo` or system TUN interface; tested with `windtf/wireproxy` v1.1.3). Set `OCRUN_WIREPROXY_BIN` to override lookup (`PATH`, `~/.local/bin/wireproxy`, `/usr/local/bin/wireproxy`).
 - **Proxy Pool** — use a configured HTTP(S) or SOCKS proxy pool.
 - **Tor** — use a locally running Tor SOCKS proxy.
-- **WireGuard** — validate and use a WireGuard configuration.
+- **WireGuard** — validate and use a system full-tunnel WireGuard configuration via `sudo wg-quick` (use **Wireproxy** above for rootless userspace `.conf` routing).
 
-OpenCode and optional backend tools (such as `usque`, `warp-cli`, Tor, or WireGuard utilities) are installed separately. `ocrun` does not install or manage system WARP, Tor, or WireGuard services.
+OpenCode and optional backend tools (such as `usque`, `ssh`, `wireproxy`, `warp-cli`, Tor, or WireGuard utilities) are installed separately. `ocrun` does not install or manage system WARP, Tor, or WireGuard services.
 
 ## Install
 
@@ -48,7 +50,7 @@ ocrun probe
 ocrun rotate
 ```
 
-`ocrun rotate --force` skips the healthy-exit short-circuit, bypasses the rolling hourly rotation cap (still recording the attempt), and requires a different, non-cooling IP bucket. `--force-backend BACKEND` can select a backend explicitly. `WireGuard` does not support in-place rotation.
+`ocrun rotate --force` skips the healthy-exit short-circuit, bypasses the rolling hourly rotation cap (still recording the attempt), and requires a different, non-cooling IP bucket. `--force-backend BACKEND` can select a backend explicitly. `WireGuard`, single-host `ssh`, and single-profile `wireproxy` do not support in-place rotation (configure additional hosts/profiles or a failover chain).
 
 Before promoting a rotated exit, all rotating backends run a double-trace exit stability check under a shared 15-second budget requiring consecutive traces to resolve to the same IP bucket (IPv4 `/32`, IPv6 `/64`). Mismatches are treated as transient candidate failures without quarantining the IP bucket in the ledger. Probes also classify content-policy and safety-filter rejections as `NonIpRefusal` so they are never misclassified as `QuotaLimited` or `IpBlocked`.
 
@@ -57,12 +59,19 @@ Running `ocrun` without a subcommand starts OpenCode.
 ## Commands
 
 ```text
-ocrun run -- <opencode-arguments...>
-ocrun [--auto-rotate | --no-auto-rotate] run -- <opencode-arguments...>
-ocrun backend <warp|usque|proxy|tor|wireguard>
+ocrun [--direct] [--auto-rotate | --no-auto-rotate] run -- <opencode-arguments...>
+ocrun backend <warp|usque|proxy|tor|wireguard|wireproxy|ssh>
 ocrun routing <on|off>
 ocrun auto-rotate <on|off>
 ocrun proxy set <proxy-url-or-pool-file>
+ocrun ssh set <hosts...>
+ocrun ssh clear|show
+ocrun wireproxy add <conf-paths...>
+ocrun wireproxy remove <name>
+ocrun wireproxy clear|show
+ocrun wireproxy single-session <on|off>
+ocrun failover set <comma-separated-targets>
+ocrun failover off|show
 ocrun tor [--port PORT] [--control-port PORT] [--password PASSWORD]
 ocrun wg <wireguard-config>
 ocrun status [--json]
@@ -80,9 +89,17 @@ ocrun init-command
 ocrun purge [--include-global]
 ```
 
-`ocrun proxy set` saves a proxy pool; credentials in configuration are kept private and redacted from status output. For a custom Usque config path, edit the `usqueConfig` value in `egress.json`; the default is `~/.local/share/ocrun/usque-config.json`. The session SOCKS listener binds only to loopback and uses an ephemeral port.
+`ocrun proxy set` saves a proxy pool; credentials in configuration are kept private and redacted from status output. For a custom Usque config path, edit the `usqueConfig` value in `egress.json`; the default is `~/.local/share/ocrun/usque-config.json`. All session-managed SOCKS listeners (`usque`, `ssh`, and `wireproxy`) bind only to loopback and use ephemeral ports.
 
-Automatic quota-triggered rotation is opt-in (`autoRotate: false` by default). Persist it with `ocrun auto-rotate on|off` or override it for one session with `--auto-rotate` / `--no-auto-rotate`. When enabled with routing active, `ocrun` watches only its isolated `<OCRUN_HOME>/engine/data/opencode/log/opencode.log` (starting at EOF so historical entries are ignored) for explicit OpenCode v2 `level=ERROR`/`WARN` free-quota errors, coalesces bursts into a single rotation over `ctl.sock`, and skips generic 429s, 502s, `FreeTierError`, and content-policy refusals. After a rotation it discards stale lines written during rotation, applies a 20-second cooldown after success or exponential backoff (`30s`–`600s`) after failure, and sends best-effort macOS notifications via `osascript`. Rotations are capped by a persisted rolling hourly budget (`maxRotationsPerHour`, default `30`), shown as `X/30 in last hour` in `ocrun status`.
+`ocrun ssh set vps1 user@example.com:2222` validates targets strictly (rejecting leading `-`, whitespace, control characters, and shell metacharacters), deduplicates while preserving order, resets `sshActive` to the first host, and resets `sshPort` to `0` without changing `backend` in `egress.json` (switch explicitly with `ocrun backend ssh`). Usernames are redacted as `***@host[:port]` in status and error output. With multiple hosts, `ocrun rotate` moves across non-cooling targets verified by double-trace and 2-of-3 probe.
+
+`ocrun wireproxy add vpn-location.conf` validates full-tunnel `.conf` files (`[Interface]`, `[Peer]`, and `0.0.0.0/0` in `AllowedIPs`) and stores copies under `<OCRUN_HOME>/wireproxy/` (`0700` directory, `0600` files). Profile names allow ASCII letters, digits, `.`, `_`, and `-` (no leading `-`, leading/trailing `.`, `..`, path separators, whitespace, or control chars; max 48 chars), and duplicate or existing names are rejected. `wireproxy add` does not change `backend` and keeps an existing `wireproxyActive` profile and `wireproxyPort` intact. Runtime wrapper INIs are created inside non-predictable `0700` temp directories (`create_new(true)`, `0600` file on Unix), invoked as `wireproxy -s -c <wrapper>` with `Stdio::null()`, and removed when the process drops. `PrivateKey`, `PresharedKey`, and raw `.conf` contents are never printed — status and CLI output show only the profile name and `[Peer]` `Endpoint` host:port. Set `wireproxySingleSession` (`false` by default) via `ocrun wireproxy single-session on|off`; when `on`, active and retired `wireproxy` tunnels are stopped before launching a replacement for 1-device VPN tiers, without affecting non-`wireproxy` tunnels.
+
+Cross-backend failover is opt-in (`failoverOrder: []` by default in `egress.json`, preserving single-backend behavior). Configure an ordered list with `ocrun failover set usque,wireproxy,ssh,direct`, clear it with `ocrun failover off`, or inspect it with `ocrun failover show`. Valid targets are `warp`, `tor`, `proxy`, `wireguard`, `wireproxy`, `usque`, `ssh`, and `direct`. When rotation exhausts the active backend, `ocrun` walks `failoverOrder` in order, skipping already-exhausted, unconfigured, cooling (`warp`/`usque` cooldown files), and full-tunnel `wireguard` targets, and stops immediately on `NonIpRefusal`. Each candidate is verified directly (double-trace + 2-of-3 probe, or direct usage probe for `direct`) before hot-swapping the live gateway without overwriting the primary `backend` or `routing` in `egress.json`.
+
+`ocrun status` checks managed child liveness locally with `try_wait()` (`usqueAlive`, `sshAlive`, `wireproxyAlive` in JSON and an exited notice in text when a live backend child has stopped), displays `activeFailover` in JSON and `backend: <primary> (active failover: <target>)` in text during failover, reports `colo=` plus best-effort IPv4/IPv6 traces, and shows `Cloudflare trace: unavailable` instead of falling back to a direct trace when `routing` is on and the offline tunnel or gateway cannot start.
+
+Automatic quota-triggered rotation is opt-in (`autoRotate: false` by default). Persist it with `ocrun auto-rotate on|off` or override it for one session with `--auto-rotate` / `--no-auto-rotate`. When enabled with routing active, `ocrun` watches only its isolated `<OCRUN_HOME>/engine/data/opencode/log/opencode.log` (starting at EOF so historical entries are ignored) for explicit OpenCode v2 `level=ERROR`/`WARN` free-quota errors, coalesces bursts into a single rotation over `ctl.sock`, and skips generic 429s, 502s, `FreeTierError`, and content-policy refusals. After a rotation it discards stale lines written during rotation, applies a 20-second cooldown after success or exponential backoff (`30s`–`600s`) after failure, and sends best-effort macOS notifications via `osascript`. On watcher startup, persisted cooldown state in `auto-rotate.json` is restored (active cooldowns clamped to `600s`; failure counts preserved across active cooldowns or restarts within `600s` of expiry, and reset to `0` once stale or when no cooldown timestamp is present). Rotations are capped by a persisted rolling hourly budget (`maxRotationsPerHour`, default `30`), shown as `X/30 in last hour` in `ocrun status`.
 
 Probe requests use the `probeModel` setting in `egress.json`, stored under `OCRUN_HOME` (by default `~/.local/share/ocrun/egress.json`). Use `ocrun probe --model MODEL` for a one-off override or `ocrun probe --set-model MODEL` to persist a new model identifier for probes and rotations. If OpenCode reports that the configured model is missing or retired, `ocrun` discovers the isolated free-model catalog and retries with an enabled free chat model, preferring reasoning- and tool-capable choices. The fallback model is reported to the caller. You can also edit the setting directly:
 
@@ -92,7 +109,7 @@ Probe requests use the `probeModel` setting in `egress.json`, stored under `OCRU
 }
 ```
 
-`ocrun models` queries OpenCode v2 with `opencode models --standalone` and filters the returned catalog by provider. The default provider is `opencode`; for `opencode` and `kilo`, free models are shown by default, while other providers show all models by default. Use `--all` to include paid models or `--free` to filter any provider to free models. Free detection recognizes `:free`, `-free`, `/free`, and zero-cost catalog metadata. `--refresh` clears ocrun's isolated model cache before querying. Model IDs with nested slashes are preserved exactly.
+`ocrun models` queries OpenCode v2 with `opencode models --standalone` and filters the returned catalog by provider. It defaults to `--provider opencode` (use `--provider <name>` for custom providers); for `opencode` and `kilo`, free models are shown by default, while other providers show all models by default. Use `--all` to include paid models or `--free` to filter any provider to free models. Free detection recognizes `:free`, `-free`, `/free`, and zero-cost catalog metadata. `--refresh` clears ocrun's isolated model cache before querying. Model IDs with nested slashes are preserved exactly.
 
 The `keep`, `hide`, `show`, `tag`, and `reset` actions manage model visibility and display names only under the selected provider in the isolated OpenCode config; `keep` applies against that provider's full catalog and rejects unknown IDs. `hide-provider` and `show-provider` add or remove the matching provider-use deny policy. These edits preserve unrelated settings and other providers.
 
