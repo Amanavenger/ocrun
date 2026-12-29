@@ -9,6 +9,7 @@ mod control;
 mod engine;
 mod models;
 mod probe;
+mod profiles;
 mod purge;
 mod status;
 mod trace;
@@ -22,6 +23,7 @@ pub(crate) use control::*;
 pub(crate) use engine::*;
 pub(crate) use models::*;
 pub(crate) use probe::*;
+pub(crate) use profiles::*;
 pub(crate) use purge::*;
 pub(crate) use status::*;
 pub(crate) use trace::*;
@@ -345,6 +347,37 @@ fn execute(cli: Cli) -> Result<(), String> {
                         format_failover_order(&config.failover_order)
                     );
                 }
+                Ok(())
+            }
+        },
+        Commands::Profile { command } => match command {
+            ProfileCommand::On => {
+                set_profiles_enabled(&base, true)?;
+                println!("profiles: on");
+                Ok(())
+            }
+            ProfileCommand::Off => {
+                set_profiles_enabled(&base, false)?;
+                println!("profiles: off");
+                Ok(())
+            }
+            ProfileCommand::Set { model_prefix, path } => {
+                let (prefix, name, bytes) = set_profile_mapping(&base, &model_prefix, &path)?;
+                println!("profile mapped: {prefix} -> {name} ({bytes} bytes)");
+                Ok(())
+            }
+            ProfileCommand::Unset { model_prefix } => {
+                let prefix = unset_profile_mapping(&base, &model_prefix)?;
+                println!("profile unmapped: {prefix}");
+                Ok(())
+            }
+            ProfileCommand::Clear => {
+                let removed = clear_profiles(&base)?;
+                println!("profiles cleared ({removed} removed)");
+                Ok(())
+            }
+            ProfileCommand::Show => {
+                print!("{}", format_profiles_summary(&base));
                 Ok(())
             }
         },

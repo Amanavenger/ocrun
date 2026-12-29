@@ -540,6 +540,7 @@ pub(crate) fn run(base: &Path, config: &Config, direct: bool, args: RunArgs) -> 
     } else {
         None
     };
+    sync_profile_plugin(base)?;
     let mut cmd = Command::new(binary);
     cmd.args(&args.args)
         .stdin(Stdio::inherit())

@@ -111,6 +111,10 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         command: FailoverCommand,
     },
+    Profile {
+        #[command(subcommand)]
+        command: ProfileCommand,
+    },
     Tor {
         #[arg(long, default_value_t = 9050)]
         port: u16,
@@ -197,6 +201,23 @@ pub(crate) enum WireproxyCommand {
 pub(crate) enum FailoverCommand {
     Set { targets: String },
     Off,
+    Show,
+}
+#[derive(Subcommand)]
+pub(crate) enum ProfileCommand {
+    On,
+    Off,
+    Set {
+        #[arg(allow_hyphen_values = true)]
+        model_prefix: String,
+        #[arg(allow_hyphen_values = true)]
+        path: String,
+    },
+    Unset {
+        #[arg(allow_hyphen_values = true)]
+        model_prefix: String,
+    },
+    Clear,
     Show,
 }
 #[derive(Clone, Copy, ValueEnum)]

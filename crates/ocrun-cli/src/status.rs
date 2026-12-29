@@ -41,6 +41,8 @@ pub(crate) struct StatusDetails<'a> {
     pub(crate) rotations_last_hour: usize,
     pub(crate) max_rotations_per_hour: u32,
     pub(crate) auto_rotate: &'a AutoLimitSnapshot,
+    pub(crate) profiles_enabled: bool,
+    pub(crate) profiles_mapped: usize,
 }
 
 pub(crate) fn status_outputs(config: &Config, details: &StatusDetails<'_>) -> (Value, String) {
@@ -81,7 +83,9 @@ pub(crate) fn status_outputs(config: &Config, details: &StatusDetails<'_>) -> (V
             "consecutiveFailures": details.auto_rotate.consecutive_failures,
             "rotationsLastHour": details.rotations_last_hour,
             "maxRotationsPerHour": details.max_rotations_per_hour,
-        }
+        },
+        "profilesEnabled": details.profiles_enabled,
+        "profilesMapped": details.profiles_mapped,
     });
     match config.backend {
         Backend::Warp => {
@@ -316,6 +320,15 @@ pub(crate) fn status_outputs(config: &Config, details: &StatusDetails<'_>) -> (V
             local_time(until)
         ));
     }
+    text.push_str(&format!(
+        "profiles: {} ({} mapped)\n",
+        if details.profiles_enabled {
+            "on"
+        } else {
+            "off"
+        },
+        details.profiles_mapped,
+    ));
     (data, text)
 }
 
@@ -411,6 +424,7 @@ pub(crate) fn status(base: &Path, config: &Config, as_json: bool) -> Result<(), 
         .as_ref()
         .map(|(_, state)| state.as_str())
         .unwrap_or("unavailable");
+    let profile_state = load_profile_state(base);
     let details = StatusDetails {
         live: live.as_ref(),
         gateway_busy,
@@ -432,6 +446,8 @@ pub(crate) fn status(base: &Path, config: &Config, as_json: bool) -> Result<(), 
         rotations_last_hour,
         max_rotations_per_hour: config.max_rotations_per_hour,
         auto_rotate: &auto_rotate,
+        profiles_enabled: profile_state.enabled,
+        profiles_mapped: profile_state.mappings.len(),
     };
     let (data, text) = status_outputs(config, &details);
     if as_json {

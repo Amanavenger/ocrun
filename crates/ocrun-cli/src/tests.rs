@@ -894,6 +894,8 @@ fn busy_gateway_status_reports_rotating_instead_of_inactive() {
         rotations_last_hour: 1,
         max_rotations_per_hour: 30,
         auto_rotate: &auto_rotate,
+        profiles_enabled: false,
+        profiles_mapped: 0,
     };
     let (data, text) = status_outputs(&config, &details);
     assert!(text.contains("gateway: busy (rotating)"), "{text}");
@@ -943,6 +945,8 @@ fn status_outputs_redact_credentials() {
         rotations_last_hour: 0,
         max_rotations_per_hour: DEFAULT_MAX_ROTATIONS_PER_HOUR,
         auto_rotate: &auto_rotate,
+        profiles_enabled: false,
+        profiles_mapped: 0,
     };
     let (data, text) = status_outputs(&config, &details);
     let json_text = data.to_string();
@@ -999,6 +1003,8 @@ fn usque_status_shows_binary_config_warp_and_cooldown_without_warp_cli_fields() 
         rotations_last_hour: 4,
         max_rotations_per_hour: 30,
         auto_rotate: &auto_rotate,
+        profiles_enabled: false,
+        profiles_mapped: 0,
     };
     let (data, text) = status_outputs(&config, &details);
     assert!(text.contains("Cloudflare trace: 2a09:bac5:40e6:a82::1 warp=on colo=DEL"));
@@ -1046,6 +1052,10 @@ fn v2_console_markers_classify_correctly() {
 #[test]
 fn content_policy_and_safety_filter_refusals_classify_as_non_ip_refusal() {
     for sample in [
+        "Upstream request failed: [invalid_request_error] Request blocked by content filter: Request blocked by safety: Blocked",
+        "Request blocked by content filter",
+        "request blocked by safety: Blocked",
+        "content_filter: ResponsibleAIPolicyViolation",
         r#"{"error":{"code":"content_filter","message":"response filtered"}}"#,
         "content_policy_violation: Your request was rejected as a result of our safety system.",
         "The response was filtered due to the prompt triggering Azure OpenAI's content management policy",
@@ -1059,10 +1069,16 @@ fn content_policy_and_safety_filter_refusals_classify_as_non_ip_refusal() {
         "This response contains harmful content",
         "This request may contain inappropriate content",
     ] {
+        let classified = classify(false, sample);
         assert_eq!(
-            classify(false, sample),
+            classified,
             Usage::NonIpRefusal,
             "expected NonIpRefusal for: {sample}"
+        );
+        assert_ne!(
+            classified,
+            Usage::QuotaLimited,
+            "must never classify as QuotaLimited for: {sample}"
         );
     }
 
@@ -2257,6 +2273,8 @@ fn status_outputs_reports_exited_live_usque_process() {
         rotations_last_hour: 0,
         max_rotations_per_hour: 30,
         auto_rotate: &AutoLimitSnapshot::default(),
+        profiles_enabled: false,
+        profiles_mapped: 0,
     };
     let (_, text) = status_outputs(&config, &details);
     assert!(text.contains("usque process: exited (will restart on next swap/rotate)"));
@@ -2456,6 +2474,8 @@ fn ssh_rotation_single_vs_multi_and_grace_retirement() {
         rotations_last_hour: 0,
         max_rotations_per_hour: 30,
         auto_rotate: &AutoLimitSnapshot::default(),
+        profiles_enabled: false,
+        profiles_mapped: 0,
     };
     let (data, text) = status_outputs(&config, &details);
     assert!(text.contains("ssh process: exited (will restart on next swap/rotate)"));
@@ -2591,6 +2611,8 @@ fn failover_chain_parsing_skipping_direct_and_primary_persistence() {
         rotations_last_hour: 1,
         max_rotations_per_hour: 30,
         auto_rotate: &AutoLimitSnapshot::default(),
+        profiles_enabled: false,
+        profiles_mapped: 0,
     };
     let (data, text) = status_outputs(&refusal_config, &details);
     assert!(text.contains("backend: usque (active failover: direct)"));
@@ -2849,6 +2871,8 @@ fn wireproxy_profile_validation_permissions_and_redaction() {
         rotations_last_hour: 0,
         max_rotations_per_hour: 30,
         auto_rotate: &AutoLimitSnapshot::default(),
+        profiles_enabled: false,
+        profiles_mapped: 0,
     };
     let (data, text) = status_outputs(&config, &details);
     assert!(text.contains("wireproxy process: exited (will restart on next swap/rotate)"));
@@ -3097,6 +3121,324 @@ fn wireproxy_offline_routing_and_ephemeral_gateway_do_not_require_preset_port() 
         trace_status_info_at(&base, &config, None),
         (None, None, None)
     );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn profiles_state_validation_permissions_sync_matching_and_status() {
+    let base = std::env::temp_dir().join(format!("ocprof-test-{}", std::process::id()));
+    let src_dir = base.join("src");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&src_dir).unwrap();
+
+    // Default state is disabled with no mappings; malformed JSON falls back safely.
+    assert_eq!(load_profile_state(&base), ProfileState::default());
+    assert!(!load_profile_state(&base).enabled);
+    fs::create_dir_all(profiles_dir(&base)).unwrap();
+    fs::write(profiles_state_path(&base), "{broken-json").unwrap();
+    assert_eq!(load_profile_state(&base), ProfileState::default());
+
+    // Atomic on/off toggle round-trip.
+    let on = set_profiles_enabled(&base, true).unwrap();
+    assert!(on.enabled);
+    assert!(load_profile_state(&base).enabled);
+    let off = set_profiles_enabled(&base, false).unwrap();
+    assert!(!off.enabled);
+    assert!(!load_profile_state(&base).enabled);
+
+    // Name & prefix validation and path-traversal rejection.
+    assert!(validate_profile_name("coding_v2.1-beta").is_ok());
+    assert!(validate_profile_name("_internal").is_ok());
+    assert!(PROFILE_PLUGIN_SOURCE.contains("/^[A-Za-z0-9_][A-Za-z0-9._-]{0,47}$/"));
+    assert!(PROFILE_PLUGIN_SOURCE.contains("crypto.randomBytes(6).toString(\"hex\")"));
+    assert!(PROFILE_PLUGIN_SOURCE.contains("text.trim().length === 0"));
+    let too_long = "a".repeat(49);
+    for bad in [
+        "",
+        "-bad",
+        ".hidden",
+        "trailing.",
+        "a..b",
+        "a/b",
+        "a\\b",
+        "bad name",
+        "bad\nname",
+        "bad\rname",
+        too_long.as_str(),
+    ] {
+        assert!(
+            validate_profile_name(bad).is_err(),
+            "expected name reject for {bad:?}"
+        );
+    }
+    assert_eq!(
+        validate_model_prefix("OpenCode/MiniMax-M2").unwrap(),
+        "opencode/minimax-m2"
+    );
+    for bad in ["", "-prefix", "has space", "line\nbreak", "ctrl\x07"] {
+        assert!(
+            validate_model_prefix(bad).is_err(),
+            "expected prefix reject for {bad:?}"
+        );
+    }
+    assert!(set_profile_mapping(&base, "opencode/m", "../evil.md").is_err());
+    assert!(set_profile_mapping(&base, "opencode/m", "-evil.md").is_err());
+    assert!(set_profile_mapping(&base, "-bad", "valid.md").is_err());
+
+    // Non-.md, non-UTF-8, and >64 KiB rejected; exact 64 KiB accepted.
+    let body = "SECRET_PROFILE_BODY_SENTINEL\n";
+    let not_md = src_dir.join("notes.txt");
+    fs::write(&not_md, body).unwrap();
+    assert!(set_profile_mapping(&base, "opencode/a", not_md.to_str().unwrap()).is_err());
+
+    let bad_utf8 = src_dir.join("badutf8.md");
+    fs::write(&bad_utf8, [0xffu8, 0xfeu8, 0x80u8]).unwrap();
+    assert!(set_profile_mapping(&base, "opencode/a", bad_utf8.to_str().unwrap()).is_err());
+
+    let empty_md = src_dir.join("empty.md");
+    fs::write(&empty_md, "").unwrap();
+    assert!(set_profile_mapping(&base, "opencode/a", empty_md.to_str().unwrap()).is_err());
+
+    let whitespace_md = src_dir.join("whitespace.md");
+    fs::write(&whitespace_md, "  \n\t\r\n ").unwrap();
+    assert!(set_profile_mapping(&base, "opencode/a", whitespace_md.to_str().unwrap()).is_err());
+
+    let over_cap = src_dir.join("over.md");
+    fs::write(&over_cap, vec![b'x'; MAX_PROFILE_BYTES + 1]).unwrap();
+    assert!(set_profile_mapping(&base, "opencode/a", over_cap.to_str().unwrap()).is_err());
+
+    let exact_cap = src_dir.join("exact.md");
+    fs::write(&exact_cap, vec![b'x'; MAX_PROFILE_BYTES]).unwrap();
+    let (_, _, exact_len) =
+        set_profile_mapping(&base, "OpenCode/Exact", exact_cap.to_str().unwrap()).unwrap();
+    assert_eq!(exact_len, MAX_PROFILE_BYTES);
+
+    let short_md = src_dir.join("short.md");
+    fs::write(&short_md, body).unwrap();
+    set_profile_mapping(&base, "OpenCode/", short_md.to_str().unwrap()).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(profiles_dir(&base))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        for file in [
+            profiles_state_path(&base),
+            profile_file_path(&base, "short"),
+            profile_file_path(&base, "exact"),
+        ] {
+            assert_eq!(
+                fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "expected 0600 on {}",
+                file.display()
+            );
+        }
+    }
+
+    // Summary never prints raw profile bodies.
+    set_profiles_enabled(&base, true).unwrap();
+    let summary = format_profiles_summary(&base);
+    assert!(summary.contains("enabled: on"));
+    assert!(summary.contains("opencode/ -> short ("));
+    assert!(summary.contains("opencode/exact -> exact (65536 bytes)"));
+    assert!(!summary.contains("SECRET_PROFILE_BODY_SENTINEL"));
+
+    // Dual-tier longest-prefix matching: provider-qualified beats bare model-ID match.
+    let state = load_profile_state(&base);
+    assert_eq!(
+        match_profile_prefix("OPENCODE", "EXACT", &state.mappings),
+        Some(("opencode/exact", "exact"))
+    );
+    assert_eq!(
+        match_profile_prefix("opencode", "exact-v2", &state.mappings),
+        Some(("opencode/exact", "exact"))
+    );
+    assert_eq!(
+        match_profile_prefix("opencode", "other", &state.mappings),
+        Some(("opencode/", "short"))
+    );
+    assert_eq!(
+        match_profile_prefix("other", "model", &state.mappings),
+        None
+    );
+
+    let mut dual_map = std::collections::BTreeMap::new();
+    dual_map.insert("deepseek-v4.1".into(), "bare".into());
+    dual_map.insert("opencode/deepseek".into(), "qualified".into());
+    dual_map.insert("anthropic/deepseek".into(), "anthropic".into());
+    assert_eq!(
+        match_profile_prefix("other", "deepseek-v4.1-flash-free", &dual_map),
+        Some(("deepseek-v4.1", "bare"))
+    );
+    assert_eq!(
+        match_profile_prefix("opencode", "deepseek-v4.1-flash-free", &dual_map),
+        Some(("opencode/deepseek", "qualified"))
+    );
+    let mut only_bare_and_other = std::collections::BTreeMap::new();
+    only_bare_and_other.insert("deepseek-v4.1".into(), "bare".into());
+    assert_eq!(
+        match_profile_prefix("opencode", "deepseek-v4.1-flash-free", &only_bare_and_other),
+        Some(("deepseek-v4.1", "bare"))
+    );
+    let mut only_anthropic = std::collections::BTreeMap::new();
+    only_anthropic.insert("anthropic/deepseek".into(), "anthropic".into());
+    assert_eq!(
+        match_profile_prefix("opencode", "deepseek-v4.1-flash-free", &only_anthropic),
+        None
+    );
+
+    // Status surfaces compact flags/counts without leaking bodies.
+    let details = StatusDetails {
+        live: None,
+        gateway_busy: false,
+        trace: None,
+        trace_colo: None,
+        trace_v4: None,
+        trace_v6: None,
+        warp_service: "",
+        warp_tunnel: "unavailable",
+        warp_proxy_owner: None,
+        usque_binary: "",
+        usque_config_exists: false,
+        wireproxy_binary: "",
+        wireproxy_profiles: &[],
+        tor_owner: None,
+        cooldown: None,
+        ledger_buckets: 0,
+        ledger_candidates: 0,
+        rotations_last_hour: 0,
+        max_rotations_per_hour: 30,
+        auto_rotate: &AutoLimitSnapshot::default(),
+        profiles_enabled: state.enabled,
+        profiles_mapped: state.mappings.len(),
+    };
+    let (data, text) = status_outputs(&Config::default(), &details);
+    assert_eq!(data["profilesEnabled"], true);
+    assert_eq!(data["profilesMapped"], 2);
+    assert!(text.contains("profiles: on (2 mapped)"));
+    assert!(!text.contains("SECRET_PROFILE_BODY_SENTINEL"));
+
+    // Write-only-on-change plugin sync writes both index.ts and tui.tsx and leaves them untouched on second sync.
+    assert!(sync_profile_plugin(&base).unwrap());
+    let plugin_path = profile_plugin_path(&base);
+    let tui_plugin_path = profile_tui_plugin_path(&base);
+    assert_eq!(
+        fs::read_to_string(&plugin_path).unwrap(),
+        PROFILE_PLUGIN_SOURCE
+    );
+    assert_eq!(
+        fs::read_to_string(&tui_plugin_path).unwrap(),
+        PROFILE_TUI_PLUGIN_SOURCE
+    );
+    assert!(PROFILE_PLUGIN_SOURCE.contains("/ocprofile [on|off|toggle|status]"));
+    assert!(PROFILE_PLUGIN_SOURCE.contains("hook calls:"));
+    assert!(PROFILE_TUI_PLUGIN_SOURCE.contains("Toggle ocrun profiles"));
+    assert!(PROFILE_TUI_PLUGIN_SOURCE.contains("Profiles: ON"));
+    assert!(PROFILE_TUI_PLUGIN_SOURCE.contains("Profiles: OFF"));
+    let mtime_before = fs::metadata(&plugin_path).unwrap().modified().unwrap();
+    let tui_mtime_before = fs::metadata(&tui_plugin_path).unwrap().modified().unwrap();
+    #[cfg(unix)]
+    let (ino_before, tui_ino_before) = {
+        use std::os::unix::fs::MetadataExt;
+        (
+            fs::metadata(&plugin_path).unwrap().ino(),
+            fs::metadata(&tui_plugin_path).unwrap().ino(),
+        )
+    };
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(!sync_profile_plugin(&base).unwrap());
+    assert_eq!(
+        fs::metadata(&plugin_path).unwrap().modified().unwrap(),
+        mtime_before
+    );
+    assert_eq!(
+        fs::metadata(&tui_plugin_path).unwrap().modified().unwrap(),
+        tui_mtime_before
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(fs::metadata(&plugin_path).unwrap().ino(), ino_before);
+        assert_eq!(
+            fs::metadata(&tui_plugin_path).unwrap().ino(),
+            tui_ino_before
+        );
+    }
+    fs::write(&plugin_path, "stale").unwrap();
+    assert!(sync_profile_plugin(&base).unwrap());
+    assert_eq!(
+        fs::read_to_string(&plugin_path).unwrap(),
+        PROFILE_PLUGIN_SOURCE
+    );
+    fs::write(&tui_plugin_path, "stale").unwrap();
+    assert!(sync_profile_plugin(&base).unwrap());
+    assert_eq!(
+        fs::read_to_string(&tui_plugin_path).unwrap(),
+        PROFILE_TUI_PLUGIN_SOURCE
+    );
+
+    // engine_env wires OCRUN_PROFILES_DIR alongside XDG_CONFIG_HOME.
+    let mut cmd = Command::new("true");
+    engine_env(&mut cmd, &base).unwrap();
+    let profiles_env = cmd
+        .get_envs()
+        .find(|(k, _)| *k == "OCRUN_PROFILES_DIR")
+        .and_then(|(_, v)| v)
+        .unwrap();
+    assert_eq!(Path::new(profiles_env), profiles_dir(&base));
+
+    // Unset, orphan cleanup vs shared retention, and clear.
+    let shared_md = src_dir.join("shared.md");
+    fs::write(&shared_md, "shared profile body\n").unwrap();
+    let alt_md = src_dir.join("alt.md");
+    fs::write(&alt_md, "alt profile body\n").unwrap();
+    set_profile_mapping(&base, "p/one", shared_md.to_str().unwrap()).unwrap();
+    set_profile_mapping(&base, "p/two", shared_md.to_str().unwrap()).unwrap();
+    assert!(profile_file_path(&base, "shared").exists());
+    // Replacing p/one keeps shared.md because p/two still references it.
+    set_profile_mapping(&base, "p/one", alt_md.to_str().unwrap()).unwrap();
+    assert!(profile_file_path(&base, "shared").exists());
+    assert!(profile_file_path(&base, "alt").exists());
+    // Unsetting p/one removes alt.md because nothing else references it.
+    assert_eq!(unset_profile_mapping(&base, "p/one").unwrap(), "p/one");
+    assert!(!profile_file_path(&base, "alt").exists());
+    // Unsetting p/two now removes shared.md because it is unreferenced.
+    assert_eq!(unset_profile_mapping(&base, "p/two").unwrap(), "p/two");
+    assert!(!profile_file_path(&base, "shared").exists());
+    // Replacing an unreferenced prefix with a different profile removes the old file.
+    set_profile_mapping(&base, "p/solo", shared_md.to_str().unwrap()).unwrap();
+    assert!(profile_file_path(&base, "shared").exists());
+    set_profile_mapping(&base, "p/solo", alt_md.to_str().unwrap()).unwrap();
+    assert!(!profile_file_path(&base, "shared").exists());
+    assert!(profile_file_path(&base, "alt").exists());
+    assert_eq!(unset_profile_mapping(&base, "p/solo").unwrap(), "p/solo");
+    assert!(!profile_file_path(&base, "alt").exists());
+
+    assert_eq!(
+        unset_profile_mapping(&base, "OpenCode/Exact").unwrap(),
+        "opencode/exact"
+    );
+    assert!(!profile_file_path(&base, "exact").exists());
+    assert!(unset_profile_mapping(&base, "opencode/missing").is_err());
+    assert_eq!(load_profile_state(&base).mappings.len(), 1);
+    assert_eq!(clear_profiles(&base).unwrap(), 1);
+    assert_eq!(load_profile_state(&base), ProfileState::default());
+
+    // CLI parsing (hyphenated values flow into validators).
+    assert!(Cli::try_parse_from(["ocrun", "profile", "on"]).is_ok());
+    assert!(Cli::try_parse_from(["ocrun", "profile", "off"]).is_ok());
+    assert!(Cli::try_parse_from(["ocrun", "profile", "set", "-bad", "-evil.md"]).is_ok());
+    assert!(Cli::try_parse_from(["ocrun", "profile", "unset", "-bad"]).is_ok());
+    assert!(Cli::try_parse_from(["ocrun", "profile", "clear"]).is_ok());
+    assert!(Cli::try_parse_from(["ocrun", "profile", "show"]).is_ok());
 
     let _ = fs::remove_dir_all(&base);
 }

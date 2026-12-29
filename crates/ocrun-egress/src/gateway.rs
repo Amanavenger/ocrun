@@ -31,6 +31,7 @@ const DRAIN_IDLE_MS: u64 = 100;
 const REAPER_INTERVAL_MS: u64 = 100;
 const TLS_PUMP_IDLE_MS: u64 = 1;
 const PUMP_BUFFER: usize = 64 * 1024;
+const COPY_BUFFER: usize = 64 * 1024;
 
 struct RouteState {
     generation: u64,
@@ -131,7 +132,7 @@ impl Gateway {
         thread::Builder::new()
             .name("ocrun-egress-gateway".into())
             .spawn(move || {
-                while !accept_stop.load(Ordering::Relaxed) {
+                while !accept_stop.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((_stream, _)) if accept_stop.load(Ordering::Acquire) => break,
                         Ok((stream, _)) => {
@@ -154,7 +155,7 @@ impl Gateway {
                                 });
                         }
                         Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(_) if accept_stop.load(Ordering::Relaxed) => break,
+                        Err(_) if accept_stop.load(Ordering::Acquire) => break,
                         Err(_) => thread::sleep(Duration::from_millis(20)),
                     }
                 }
@@ -269,7 +270,7 @@ impl Gateway {
     /// Stops the listener and immediately closes all connections (used when routing is turned
     /// off).
     pub fn shutdown(&self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         let _ = TcpStream::connect_timeout(&self.local, Duration::from_millis(100));
         {
             let mut route = self.state.lock_route();
@@ -896,7 +897,7 @@ fn relay_plain(
 }
 
 fn copy_loop(reader: &mut TcpStream, writer: &mut TcpStream, activity: &AtomicU64) {
-    let mut buf = [0u8; 16 * 1024];
+    let mut buf = [0u8; COPY_BUFFER];
     loop {
         match reader.read(&mut buf) {
             Ok(0) => break,

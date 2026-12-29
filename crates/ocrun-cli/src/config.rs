@@ -295,6 +295,7 @@ pub(crate) fn engine_env(cmd: &mut Command, base: &Path) -> Result<(), String> {
     cmd.env("XDG_DATA_HOME", engine_dir(base, "data"));
     cmd.env("XDG_STATE_HOME", engine_dir(base, "state"));
     cmd.env("XDG_CACHE_HOME", engine_dir(base, "cache"));
+    cmd.env("OCRUN_PROFILES_DIR", profiles_dir(base));
     for key in [
         "OPENCODE_CONFIG",
         "OPENCODE_CONFIG_DIR",
