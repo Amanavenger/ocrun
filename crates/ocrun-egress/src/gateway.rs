@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use super::bypass::BypassList;
 use super::proxy::{ProxyScheme, ProxySpec};
 
 type HeadResult = Result<Option<(Vec<u8>, Vec<u8>)>, String>;
@@ -37,6 +38,7 @@ struct RouteState {
     generation: u64,
     upstream: Option<ProxySpec>,
     direct: bool,
+    direct_bypass: BypassList,
 }
 
 struct ConnHandle {
@@ -80,6 +82,10 @@ impl State {
         self.lock_route().generation
     }
 
+    fn is_bypassed(&self, host: &str) -> bool {
+        self.lock_route().direct_bypass.matches_host(host)
+    }
+
     /// Attaches a shutdown handle for the remote socket of a connection. Returns `false` when the
     /// connection was already reaped (for example while it was still connecting), in which case
     /// the caller must abort and drop the remote socket.
@@ -121,6 +127,7 @@ impl Gateway {
                 generation: 0,
                 upstream: None,
                 direct: false,
+                direct_bypass: BypassList::default(),
             }),
             conns: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
@@ -244,6 +251,17 @@ impl Gateway {
         route.upstream = None;
         route.direct = false;
         route.generation
+    }
+
+    /// Replaces the live direct-bypass domain list without dropping existing connections.
+    pub fn set_direct_bypass(&self, patterns: Vec<String>) {
+        let list = BypassList::from_normalized(patterns);
+        self.state.lock_route().direct_bypass = list;
+    }
+
+    /// Returns the currently active normalized direct-bypass patterns.
+    pub fn direct_bypass(&self) -> Vec<String> {
+        self.state.lock_route().direct_bypass.patterns().to_vec()
     }
 
     /// Closes idle connections that belong to an older generation and returns how many were
@@ -464,7 +482,8 @@ fn handle_client(
                 "CONNECT target must be host:port",
             );
         };
-        let tunnel = match if direct {
+        let bypass_direct = direct || state.is_bypassed(&host);
+        let tunnel = match if bypass_direct {
             connect_tcp(&host, port).map(|tcp| Tunnel {
                 remote: Remote::Plain(tcp),
                 preloaded: Vec::new(),
@@ -503,7 +522,8 @@ fn handle_client(
             "plain HTTP proxy requests must use an absolute http:// URL",
         );
     };
-    let mut tunnel = match if direct {
+    let bypass_direct = direct || state.is_bypassed(&host);
+    let mut tunnel = match if bypass_direct {
         connect_tcp(&host, port).map(|tcp| Tunnel {
             remote: Remote::Plain(tcp),
             preloaded: Vec::new(),
@@ -514,7 +534,7 @@ fn handle_client(
         Ok(tunnel) => tunnel,
         Err(reason) => return write_error(&mut client, 502, "Bad Gateway", &reason),
     };
-    let request = if direct || upstream.as_ref().is_some_and(ProxySpec::is_socks) {
+    let request = if bypass_direct || upstream.as_ref().is_some_and(ProxySpec::is_socks) {
         format!("{method} {origin} {version}\r\n{filtered}Connection: close\r\n\r\n")
     } else {
         let absolute = absolute_http_url(&host, port, &origin);
@@ -2106,5 +2126,115 @@ mod tests {
             assert!(Instant::now() < deadline, "gateway listener did not stop");
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    fn start_local_http_echo_server() -> (u16, Arc<AtomicBool>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        thread::spawn(move || {
+            while !stop_clone.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let Ok(n) = stream.read(&mut buf) else {
+                    continue;
+                };
+                if n == 0 {
+                    continue;
+                }
+                let text = String::from_utf8_lossy(&buf[..n]);
+                if text.starts_with("GET ") {
+                    let body = "DIRECT_HTTP_OK";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    let _ = stream.write_all(&buf[..n]);
+                }
+            }
+        });
+        (port, stop)
+    }
+
+    #[test]
+    fn direct_bypass_routes_connect_and_plain_http_directly_and_updates_live() {
+        let (echo_port, echo_stop) = start_local_http_echo_server();
+        let gateway = Gateway::start().unwrap();
+        // Dead upstream proxy on port 1: non-bypassed traffic must fail with 502.
+        gateway.set_upstream(ProxySpec::parse("http://user:secret@127.0.0.1:1").unwrap());
+        gateway.set_direct_bypass(vec!["127.0.0.1".into()]);
+        assert_eq!(gateway.direct_bypass(), vec!["127.0.0.1"]);
+
+        // 1. Bypassed CONNECT succeeds directly against local echo server.
+        let mut client = connect_client(&gateway);
+        let head = open_tunnel(&mut client, &format!("127.0.0.1:{echo_port}"));
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        client.write_all(b"ping").unwrap();
+        let mut reply = [0u8; 4];
+        client.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"ping");
+
+        // 2. Non-bypassed CONNECT hits the dead upstream and returns 502 without leaking creds.
+        let mut blocked = connect_client(&gateway);
+        let head = open_tunnel(&mut blocked, &format!("localhost:{echo_port}"));
+        assert!(head.starts_with("HTTP/1.1 502"), "{head}");
+        let mut body = String::new();
+        blocked.read_to_string(&mut body).unwrap();
+        assert!(!body.contains("secret"), "{body}");
+
+        // 3. Bypassed plain HTTP request succeeds directly without Proxy-Authorization.
+        let mut http_ok = connect_client(&gateway);
+        write!(
+            http_ok,
+            "GET http://127.0.0.1:{echo_port}/ok HTTP/1.1\r\nHost: 127.0.0.1:{echo_port}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut resp = String::new();
+        http_ok.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert!(resp.ends_with("DIRECT_HTTP_OK"), "{resp}");
+
+        // 4. Non-bypassed plain HTTP request hits the dead upstream and fails with 502.
+        let mut http_blocked = connect_client(&gateway);
+        write!(
+            http_blocked,
+            "GET http://localhost:{echo_port}/blocked HTTP/1.1\r\nHost: localhost:{echo_port}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut resp_blocked = String::new();
+        http_blocked.read_to_string(&mut resp_blocked).unwrap();
+        assert!(resp_blocked.starts_with("HTTP/1.1 502"), "{resp_blocked}");
+
+        // 5. Removing host live via set_direct_bypass sends subsequent requests back to upstream.
+        let gen_before = gateway.generation();
+        gateway.set_direct_bypass(Vec::new());
+        assert_eq!(gateway.generation(), gen_before);
+        assert!(gateway.direct_bypass().is_empty());
+
+        let mut after_connect = connect_client(&gateway);
+        let head = open_tunnel(&mut after_connect, &format!("127.0.0.1:{echo_port}"));
+        assert!(head.starts_with("HTTP/1.1 502"), "{head}");
+
+        let mut after_http = connect_client(&gateway);
+        write!(
+            after_http,
+            "GET http://127.0.0.1:{echo_port}/ok HTTP/1.1\r\nHost: 127.0.0.1:{echo_port}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut resp_after = String::new();
+        after_http.read_to_string(&mut resp_after).unwrap();
+        assert!(resp_after.starts_with("HTTP/1.1 502"), "{resp_after}");
+
+        echo_stop.store(true, Ordering::Release);
+        gateway.shutdown();
     }
 }

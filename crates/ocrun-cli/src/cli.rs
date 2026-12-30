@@ -111,6 +111,10 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         command: FailoverCommand,
     },
+    Bypass {
+        #[command(subcommand)]
+        command: BypassCommand,
+    },
     Profile {
         #[command(subcommand)]
         command: ProfileCommand,
@@ -201,6 +205,19 @@ pub(crate) enum WireproxyCommand {
 pub(crate) enum FailoverCommand {
     Set { targets: String },
     Off,
+    Show,
+}
+#[derive(Subcommand)]
+pub(crate) enum BypassCommand {
+    Add {
+        #[arg(allow_hyphen_values = true)]
+        pattern: String,
+    },
+    Remove {
+        #[arg(allow_hyphen_values = true)]
+        pattern: String,
+    },
+    Clear,
     Show,
 }
 #[derive(Subcommand)]

@@ -362,6 +362,7 @@ pub(crate) fn new_gateway_with_upstream(
     override_upstream: Option<ProxySpec>,
 ) -> Result<Option<Arc<Gateway>>, String> {
     let gateway = Arc::new(Gateway::start()?);
+    gateway.set_direct_bypass(config.direct_bypass.clone());
     if config.routing {
         let upstream = match override_upstream {
             Some(spec) => Some(spec),

@@ -211,7 +211,29 @@ pub(crate) fn start_control_with_listener(
                                     })
                                     .unwrap_or(false)
                             });
-                        json!({"ok":true,"backend":live_config.backend.to_string(),"routing":live_config.routing,"generation":gateway.as_ref().map_or(0, |g| g.generation()),"connections":gateway.as_ref().map_or(0, |g| g.connection_count()),"oldConnections":gateway.as_ref().map_or(0, |g| g.old_connection_count()),"port":gateway.as_ref().map(|g| g.port()),"usqueAlive":usque_alive,"sshAlive":ssh_alive,"wireproxyAlive":wireproxy_alive,"activeFailover":active_failover,"autoRotate":auto_rotate})
+                        json!({"ok":true,"backend":live_config.backend.to_string(),"routing":live_config.routing,"generation":gateway.as_ref().map_or(0, |g| g.generation()),"connections":gateway.as_ref().map_or(0, |g| g.connection_count()),"oldConnections":gateway.as_ref().map_or(0, |g| g.old_connection_count()),"port":gateway.as_ref().map(|g| g.port()),"usqueAlive":usque_alive,"sshAlive":ssh_alive,"wireproxyAlive":wireproxy_alive,"activeFailover":active_failover,"autoRotate":auto_rotate,"directBypass":live_config.direct_bypass})
+                    },
+                    "set_bypass" => {
+                        let raw_patterns: Vec<String> = request["patterns"]
+                            .as_array()
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(|item| item.as_str().map(str::to_owned))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        match ocrun_egress::bypass::BypassList::from_patterns(raw_patterns) {
+                            Ok(list) => {
+                                let normalized = list.patterns().to_vec();
+                                live_config.direct_bypass = normalized.clone();
+                                if let Some(g) = gateway.as_ref() {
+                                    g.set_direct_bypass(normalized.clone());
+                                }
+                                json!({"ok":true,"directBypass":normalized})
+                            }
+                            Err(error) => json!({"ok":false,"error":error}),
+                        }
                     },
                     "swap" | "swap_direct" => match gateway.as_ref() {
                         Some(g) if method == "swap_direct" || request["upstream"].as_str() == Some("direct") || request["upstream"].is_null() => {
@@ -426,6 +448,39 @@ pub(crate) fn ctl_request(_: &Path, _: Value) -> Result<Value, String> {
 #[cfg(not(unix))]
 pub(crate) fn ctl_request_with_timeout(_: &Path, _: Value, _: Duration) -> Result<Value, String> {
     Err("control socket requires Unix domain sockets".into())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LiveBypassSync {
+    Applied,
+    Offline,
+    Busy,
+}
+
+pub(crate) fn push_live_bypass_with_timeout(
+    base: &Path,
+    patterns: &[String],
+    timeout: Duration,
+) -> Result<LiveBypassSync, String> {
+    match ctl_request_classified(
+        &base.join("ctl.sock"),
+        json!({"method":"set_bypass","patterns":patterns}),
+        timeout,
+    ) {
+        Ok(response) => {
+            if response["ok"].as_bool() == Some(true) {
+                Ok(LiveBypassSync::Applied)
+            } else {
+                Err(response["error"]
+                    .as_str()
+                    .unwrap_or("live bypass update failed")
+                    .to_owned())
+            }
+        }
+        Err((CtlErrorKind::Busy, _)) => Ok(LiveBypassSync::Busy),
+        Err((CtlErrorKind::Unavailable, _)) => Ok(LiveBypassSync::Offline),
+        Err((_, error)) => Err(error),
+    }
 }
 
 pub(crate) fn probe_with_model_report(

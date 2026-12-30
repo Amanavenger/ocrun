@@ -43,6 +43,78 @@ pub(crate) fn print_rotation_messages(purged: bool, warning: Option<&str>) {
     }
 }
 
+pub(crate) fn apply_bypass_command(
+    base: &Path,
+    config: &mut Config,
+    command: BypassCommand,
+    timeout: std::time::Duration,
+) -> Result<String, String> {
+    match command {
+        BypassCommand::Add { pattern } => {
+            let normalized = ocrun_egress::bypass::normalize_bypass_pattern(&pattern)?;
+            let mut list = config.direct_bypass.clone();
+            list.push(normalized.clone());
+            let bypass = ocrun_egress::bypass::BypassList::from_patterns(list)?;
+            config.direct_bypass = bypass.patterns().to_vec();
+            save_config(base, config)?;
+            Ok(
+                match push_live_bypass_with_timeout(base, &config.direct_bypass, timeout)? {
+                    LiveBypassSync::Applied => {
+                        format!("direct bypass added (applied live): {normalized}")
+                    }
+                    LiveBypassSync::Offline => format!("direct bypass added: {normalized}"),
+                    LiveBypassSync::Busy => format!(
+                        "direct bypass added: {normalized} (saved; live session busy, retry after rotation or restart to apply live)"
+                    ),
+                },
+            )
+        }
+        BypassCommand::Remove { pattern } => {
+            let normalized = ocrun_egress::bypass::normalize_bypass_pattern(&pattern)?;
+            let before = config.direct_bypass.len();
+            config.direct_bypass.retain(|entry| entry != &normalized);
+            let removed = config.direct_bypass.len() != before;
+            save_config(base, config)?;
+            let sync = push_live_bypass_with_timeout(base, &config.direct_bypass, timeout)?;
+            if !removed {
+                return Ok(format!("direct bypass not found: {normalized}"));
+            }
+            Ok(match sync {
+                LiveBypassSync::Applied => {
+                    format!("direct bypass removed (applied live): {normalized}")
+                }
+                LiveBypassSync::Offline => format!("direct bypass removed: {normalized}"),
+                LiveBypassSync::Busy => format!(
+                    "direct bypass removed: {normalized} (saved; live session busy, retry after rotation or restart to apply live)"
+                ),
+            })
+        }
+        BypassCommand::Clear => {
+            config.direct_bypass.clear();
+            save_config(base, config)?;
+            Ok(
+                match push_live_bypass_with_timeout(base, &config.direct_bypass, timeout)? {
+                    LiveBypassSync::Applied => "direct bypass cleared (applied live)".to_owned(),
+                    LiveBypassSync::Offline => "direct bypass cleared".to_owned(),
+                    LiveBypassSync::Busy => {
+                        "direct bypass cleared (saved; live session busy, retry after rotation or restart to apply live)".to_owned()
+                    }
+                },
+            )
+        }
+        BypassCommand::Show => {
+            if config.direct_bypass.is_empty() {
+                Ok("direct bypass: none".to_owned())
+            } else {
+                Ok(format!(
+                    "direct bypass: {}",
+                    config.direct_bypass.join(", ")
+                ))
+            }
+        }
+    }
+}
+
 pub(crate) fn print_rotation_result_with_failover(
     backend: Backend,
     rotated: bool,
@@ -350,6 +422,13 @@ fn execute(cli: Cli) -> Result<(), String> {
                 Ok(())
             }
         },
+        Commands::Bypass { command } => {
+            println!(
+                "{}",
+                apply_bypass_command(&base, &mut config, command, CTL_TIMEOUT)?
+            );
+            Ok(())
+        }
         Commands::Profile { command } => match command {
             ProfileCommand::On => {
                 set_profiles_enabled(&base, true)?;

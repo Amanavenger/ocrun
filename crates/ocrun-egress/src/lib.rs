@@ -1,4 +1,5 @@
 //! Standalone loopback egress and rotation helpers used by `ocrun`.
+pub mod bypass;
 pub mod gateway;
 pub mod ledger;
 pub mod pool;

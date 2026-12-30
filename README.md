@@ -72,6 +72,10 @@ ocrun wireproxy clear|show
 ocrun wireproxy single-session <on|off>
 ocrun failover set <comma-separated-targets>
 ocrun failover off|show
+ocrun bypass add <pattern>
+ocrun bypass remove <pattern>
+ocrun bypass clear
+ocrun bypass show
 ocrun profile <on|off|clear|show>
 ocrun profile set <model-prefix> <path-to-md>
 ocrun profile unset <model-prefix>
@@ -104,6 +108,8 @@ ocrun purge [--include-global]
 `ocrun wireproxy add vpn-location.conf` validates full-tunnel `.conf` files (`[Interface]`, `[Peer]`, and `0.0.0.0/0` in `AllowedIPs`) and stores copies under `<OCRUN_HOME>/wireproxy/` (`0700` directory, `0600` files). Profile names allow ASCII letters, digits, `.`, `_`, and `-` (no leading `-`, leading/trailing `.`, `..`, path separators, whitespace, or control chars; max 48 chars), and duplicate or existing names are rejected. `wireproxy add` does not change `backend` and keeps an existing `wireproxyActive` profile and `wireproxyPort` intact. Runtime wrapper INIs are created inside non-predictable `0700` temp directories (`create_new(true)`, `0600` file on Unix), invoked as `wireproxy -s -c <wrapper>` with `Stdio::null()`, and removed when the process drops. `PrivateKey`, `PresharedKey`, and raw `.conf` contents are never printed — status and CLI output show only the profile name and `[Peer]` `Endpoint` host:port. Set `wireproxySingleSession` (`false` by default) via `ocrun wireproxy single-session on|off`; when `on`, active and retired `wireproxy` tunnels are stopped before launching a replacement for 1-device VPN tiers, without affecting non-`wireproxy` tunnels.
 
 Cross-backend failover is opt-in (`failoverOrder: []` by default in `egress.json`, preserving single-backend behavior). Configure an ordered list with `ocrun failover set usque,wireproxy,ssh,direct`, clear it with `ocrun failover off`, or inspect it with `ocrun failover show`. Valid targets are `warp`, `tor`, `proxy`, `wireguard`, `wireproxy`, `usque`, `ssh`, and `direct`. When rotation exhausts the active backend, `ocrun` walks `failoverOrder` in order, skipping already-exhausted, unconfigured, cooling (`warp`/`usque` cooldown files), and full-tunnel `wireguard` targets, and stops immediately on `NonIpRefusal`. Each candidate is verified directly (double-trace + 2-of-3 probe, or direct usage probe for `direct`) before hot-swapping the live gateway without overwriting the primary `backend` or `routing` in `egress.json`.
+
+Domain-scoped direct bypass routes exact hostnames (such as `api.example.com`) and subdomain suffixes (`.example.com`, or `*.example.com` normalized to `.example.com`, matching the apex and subdomains without matching lookalikes like `evil-example.com`) directly instead of through the active upstream backend. Rules are validated, deduplicated, sorted, and persisted in `egress.json` under `directBypass` (empty by default). Changes hot-apply over `ctl.sock` without dropping active connections (if the live control socket is busy, such as mid-rotation, the change is saved to `egress.json` for a later retry or restart). Bypassed connections dial directly without mutating tunnel health or triggering failover/rotation, and the active list is reported in `ocrun status` and `ocrun status --json` (`directBypass`).
 
 `ocrun status` checks managed child liveness locally with `try_wait()` (`usqueAlive`, `sshAlive`, `wireproxyAlive` in JSON and an exited notice in text when a live backend child has stopped), displays `activeFailover` in JSON and `backend: <primary> (active failover: <target>)` in text during failover, reports `colo=` plus best-effort IPv4/IPv6 traces, shows `profilesEnabled`, `profilesMapped`, and `profilesRemote` (`{ repo, cached }` or `null`) in JSON (`profiles: on|off (N mapped)` plus `, remote: owner/repo@ref, N cached` in text when configured), and shows `Cloudflare trace: unavailable` instead of falling back to a direct trace when `routing` is on and the offline tunnel or gateway cannot start.
 

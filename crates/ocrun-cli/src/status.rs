@@ -56,6 +56,7 @@ pub(crate) fn status_outputs(config: &Config, details: &StatusDetails<'_>) -> (V
         "backend": config.backend.to_string(),
         "activeFailover": active_failover,
         "failoverOrder": config.failover_order,
+        "directBypass": config.direct_bypass,
         "routing": config.routing,
         "activeProxy": if config.backend == Backend::Proxy { ProxySpec::parse(&config.proxy_active).ok().map(|spec| spec.redacted()) } else { None },
         "gateway": details.live.cloned().unwrap_or_else(|| {
@@ -160,6 +161,12 @@ pub(crate) fn status_outputs(config: &Config, details: &StatusDetails<'_>) -> (V
         text.push_str(&format!(
             "failover: {}\n",
             format_failover_order(&config.failover_order)
+        ));
+    }
+    if !config.direct_bypass.is_empty() {
+        text.push_str(&format!(
+            "direct bypass: {}\n",
+            config.direct_bypass.join(", ")
         ));
     }
     if config.backend == Backend::Proxy {

@@ -4163,3 +4163,192 @@ fn profile_remote_sync_falls_back_to_git_trees_on_manifest_404() {
     let _ = server.join();
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn direct_bypass_config_cli_status_and_live_ctl_hot_update() {
+    // Legacy egress.json without directBypass deserializes with empty list.
+    let legacy: Config = serde_json::from_str(r#"{"backend":"usque","routing":true}"#).unwrap();
+    assert!(legacy.direct_bypass.is_empty());
+
+    // CLI parsing (hyphenated patterns flow into normalizer).
+    assert!(Cli::try_parse_from(["ocrun", "bypass", "add", "*.example.com"]).is_ok());
+    assert!(Cli::try_parse_from(["ocrun", "bypass", "add", "-bad.example"]).is_ok());
+    assert!(Cli::try_parse_from(["ocrun", "bypass", "remove", "api.example.com"]).is_ok());
+    assert!(Cli::try_parse_from(["ocrun", "bypass", "clear"]).is_ok());
+    assert!(Cli::try_parse_from(["ocrun", "bypass", "show"]).is_ok());
+
+    let base = std::env::temp_dir().join(format!("ocbypass-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+
+    // Persistence round-trip + new_gateway_with_upstream passes direct_bypass into gateway.
+    let config = Config {
+        backend: Backend::Proxy,
+        routing: true,
+        proxy_active: "http://127.0.0.1:1".into(),
+        direct_bypass: vec![".bypassed.sh".into(), "api.exact.sh".into()],
+        ..Config::default()
+    };
+    save_config(&base, &config).unwrap();
+    let reloaded = load_config(&base).unwrap();
+    assert_eq!(reloaded.direct_bypass, vec![".bypassed.sh", "api.exact.sh"]);
+
+    let gateway = new_gateway_with_upstream(&reloaded, None).unwrap().unwrap();
+    assert_eq!(
+        gateway.direct_bypass(),
+        vec![".bypassed.sh", "api.exact.sh"]
+    );
+
+    // Status JSON & text include directBypass when non-empty, omit text line when empty.
+    let details = StatusDetails {
+        live: None,
+        gateway_busy: false,
+        trace: None,
+        trace_colo: None,
+        trace_v4: None,
+        trace_v6: None,
+        warp_service: "",
+        warp_tunnel: "unavailable",
+        warp_proxy_owner: None,
+        usque_binary: "",
+        usque_config_exists: false,
+        wireproxy_binary: "",
+        wireproxy_profiles: &[],
+        tor_owner: None,
+        cooldown: None,
+        ledger_buckets: 0,
+        ledger_candidates: 0,
+        rotations_last_hour: 0,
+        max_rotations_per_hour: 30,
+        auto_rotate: &AutoLimitSnapshot::default(),
+        profiles_enabled: false,
+        profiles_mapped: 0,
+        profiles_remote_repo: None,
+        profiles_remote_cached: 0,
+    };
+    let (data, text) = status_outputs(&reloaded, &details);
+    assert_eq!(
+        data["directBypass"],
+        json!([".bypassed.sh", "api.exact.sh"])
+    );
+    assert!(text.contains("direct bypass: .bypassed.sh, api.exact.sh"));
+    let (empty_data, empty_text) = status_outputs(&Config::default(), &details);
+    assert_eq!(empty_data["directBypass"], json!([]));
+    assert!(!empty_text.contains("direct bypass:"));
+
+    // Offline push_live_bypass_with_timeout returns Ok(LiveBypassSync::Offline) gracefully.
+    assert_eq!(
+        push_live_bypass_with_timeout(&base, &reloaded.direct_bypass, CTL_TIMEOUT).unwrap(),
+        LiveBypassSync::Offline
+    );
+
+    // Live ctl.sock hot-update applies normalized patterns and rejects invalid ones.
+    #[cfg(unix)]
+    {
+        let socket = base.join("ctl.sock");
+        let stop = Arc::new(AtomicBool::new(false));
+        let managed = Arc::new(Mutex::new(ManagedTunnelState::default()));
+        let handle = start_control(
+            base.clone(),
+            socket.clone(),
+            Arc::clone(&stop),
+            Some(Arc::clone(&gateway)),
+            reloaded.clone(),
+            managed,
+        )
+        .unwrap();
+
+        let next = vec!["*.New.SH.".into(), "api.new.sh".into(), ".new.sh".into()];
+        assert_eq!(
+            push_live_bypass_with_timeout(&base, &next, CTL_TIMEOUT).unwrap(),
+            LiveBypassSync::Applied
+        );
+        assert_eq!(gateway.direct_bypass(), vec![".new.sh", "api.new.sh"]);
+
+        let status = ctl_request(&socket, json!({"method":"status"})).unwrap();
+        assert_eq!(status["directBypass"], json!([".new.sh", "api.new.sh"]));
+
+        assert!(push_live_bypass_with_timeout(&base, &["bad:443".into()], CTL_TIMEOUT).is_err());
+        assert_eq!(gateway.direct_bypass(), vec![".new.sh", "api.new.sh"]);
+
+        assert_eq!(
+            push_live_bypass_with_timeout(&base, &[], CTL_TIMEOUT).unwrap(),
+            LiveBypassSync::Applied
+        );
+        assert!(gateway.direct_bypass().is_empty());
+
+        stop.store(true, Ordering::Release);
+        let _ = std::os::unix::net::UnixStream::connect(&socket);
+        let _ = handle.join();
+    }
+
+    // Busy/unresponsive ctl.sock persists egress.json and returns a non-fatal saved/busy message.
+    #[cfg(unix)]
+    {
+        let socket = base.join("ctl.sock");
+        let _ = fs::remove_file(&socket);
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let release = Arc::new(AtomicBool::new(false));
+        let release_thread = Arc::clone(&release);
+        let server = thread::spawn(move || {
+            let mut held = Vec::new();
+            while !release_thread.load(Ordering::Acquire) {
+                if let Ok((stream, _)) = listener.accept() {
+                    held.push(stream);
+                }
+            }
+        });
+
+        let mut cfg = Config::default();
+        let short = Duration::from_millis(120);
+        let msg = apply_bypass_command(
+            &base,
+            &mut cfg,
+            BypassCommand::Add {
+                pattern: "*.Busy.Example".into(),
+            },
+            short,
+        )
+        .unwrap();
+        assert_eq!(
+            msg,
+            "direct bypass added: .busy.example (saved; live session busy, retry after rotation or restart to apply live)"
+        );
+        assert_eq!(
+            load_config(&base).unwrap().direct_bypass,
+            vec![".busy.example"]
+        );
+
+        let msg = apply_bypass_command(
+            &base,
+            &mut cfg,
+            BypassCommand::Remove {
+                pattern: ".busy.example".into(),
+            },
+            short,
+        )
+        .unwrap();
+        assert_eq!(
+            msg,
+            "direct bypass removed: .busy.example (saved; live session busy, retry after rotation or restart to apply live)"
+        );
+        assert!(load_config(&base).unwrap().direct_bypass.is_empty());
+
+        cfg.direct_bypass = vec!["api.busy.example".into()];
+        save_config(&base, &cfg).unwrap();
+        let msg = apply_bypass_command(&base, &mut cfg, BypassCommand::Clear, short).unwrap();
+        assert_eq!(
+            msg,
+            "direct bypass cleared (saved; live session busy, retry after rotation or restart to apply live)"
+        );
+        assert!(load_config(&base).unwrap().direct_bypass.is_empty());
+
+        release.store(true, Ordering::Release);
+        let _ = std::os::unix::net::UnixStream::connect(&socket);
+        let _ = server.join();
+        let _ = fs::remove_file(&socket);
+    }
+
+    gateway.shutdown();
+    let _ = fs::remove_dir_all(&base);
+}

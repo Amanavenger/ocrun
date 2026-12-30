@@ -193,6 +193,8 @@ pub(crate) struct Config {
     pub(crate) auto_rotate: bool,
     #[serde(default = "default_max_rotations_per_hour")]
     pub(crate) max_rotations_per_hour: u32,
+    #[serde(default)]
+    pub(crate) direct_bypass: Vec<String>,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -220,6 +222,7 @@ impl Default for Config {
             failover_order: Vec::new(),
             auto_rotate: false,
             max_rotations_per_hour: DEFAULT_MAX_ROTATIONS_PER_HOUR,
+            direct_bypass: Vec::new(),
         }
     }
 }
