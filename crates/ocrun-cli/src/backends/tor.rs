@@ -25,17 +25,16 @@ pub(crate) fn rotate_tor(
     config: &Config,
     force_rotation: bool,
 ) -> Result<bool, String> {
-    let current_usage = run_probe(base, config)?.0;
+    let (current_usage, current_trace) = run_probe(base, config, None)?;
     if current_usage == Usage::NonIpRefusal {
         return Err(
             "the provider refused free usage for a non-IP reason; Tor rotation stopped".into(),
         );
     }
-    let current_trace = trace_report(config).ok();
-    let mut previous_ip = current_trace.as_ref().map(|(ip, _)| ip.clone());
+    let mut previous_ip = current_trace.as_ref().map(|info| info.ip.clone());
     let mut visited = HashSet::new();
-    if let Some((ip, _)) = current_trace
-        && let Some(bucket) = bucket_key(&ip)
+    if let Some(trace) = current_trace
+        && let Some(bucket) = bucket_key(&trace.ip)
     {
         visited.insert(bucket.clone());
         record_bucket_usage(base, &bucket, current_usage)?;
@@ -51,13 +50,14 @@ pub(crate) fn rotate_tor(
         if let Some(last) = last_newnym {
             let elapsed = last.elapsed();
             if elapsed < Duration::from_secs(10) {
-                thread::sleep(Duration::from_secs(10) - elapsed);
+                thread::sleep(remaining_budget(Duration::from_secs(10) - elapsed)?);
             }
         }
-        ocrun_egress::tor::newnym(config.tor_port, &config.tor_password)?;
+        let deadline = Instant::now() + remaining_budget(USQUE_ROTATION_BUDGET)?;
+        ocrun_egress::tor::newnym_until(config.tor_port, &config.tor_password, deadline)?;
         last_newnym = Some(Instant::now());
-        thread::sleep(Duration::from_millis(1500));
-        let deadline = Instant::now() + Duration::from_secs(24);
+        thread::sleep(remaining_budget(Duration::from_millis(1500))?);
+        let deadline = Instant::now() + remaining_budget(Duration::from_secs(24))?;
         let mut changed_exit = None;
         while Instant::now() < deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -80,7 +80,7 @@ pub(crate) fn rotate_tor(
         if changed_exit.is_none() {
             continue;
         }
-        let Ok(stable) = verify_stable_exit(config, STABLE_TRACE_BUDGET) else {
+        let Ok((stable, gateway)) = verify_stable_exit(config, STABLE_TRACE_BUDGET) else {
             continue;
         };
         let (ip, bucket) = (stable.ip, stable.bucket);
@@ -94,7 +94,7 @@ pub(crate) fn rotate_tor(
         {
             continue;
         }
-        let usage = run_probe(base, config)?.0;
+        let usage = probe_candidate(base, config, &gateway)?;
         if usage == Usage::NonIpRefusal {
             return Err(
                 "the provider refused free usage for a non-IP reason; Tor rotation stopped".into(),

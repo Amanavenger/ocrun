@@ -8,7 +8,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const IO_TIMEOUT: Duration = Duration::from_secs(6);
@@ -17,28 +17,42 @@ const MAX_REPLY_LINES: usize = 200;
 struct Session {
     writer: TcpStream,
     reader: BufReader<TcpStream>,
+    deadline: Instant,
 }
 
 impl Session {
-    fn connect(port: u16) -> Result<Self, String> {
+    fn connect(port: u16, deadline: Instant) -> Result<Self, String> {
         if port == 0 {
             return Err("The Tor control port is not set.".into());
         }
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-        let stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("Tor control deadline exceeded".into());
+        }
+        let stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT.min(left))
             .map_err(|err| format!("control port 127.0.0.1:{port} is not reachable ({err})"))?;
-        let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
         let reader_stream = stream
             .try_clone()
             .map_err(|err| format!("could not set up the control connection: {err}"))?;
         Ok(Self {
             writer: stream,
             reader: BufReader::new(reader_stream),
+            deadline,
         })
     }
 
     fn command(&mut self, line: &str) -> Result<Vec<String>, String> {
+        let timeout = || {
+            let left = self.deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err("Tor control deadline exceeded".to_owned());
+            }
+            Ok(Some(left.min(IO_TIMEOUT)))
+        };
+        self.writer
+            .set_write_timeout(timeout()?)
+            .map_err(|e| e.to_string())?;
         self.writer
             .write_all(line.as_bytes())
             .and_then(|()| self.writer.write_all(b"\r\n"))
@@ -46,14 +60,28 @@ impl Session {
             .map_err(|err| format!("could not send a command to Tor: {err}"))?;
         let mut lines: Vec<String> = Vec::new();
         loop {
-            let mut raw = String::new();
-            let read = self
-                .reader
-                .read_line(&mut raw)
-                .map_err(|err| format!("could not read Tor's reply: {err}"))?;
-            if read == 0 {
-                return Err("Tor closed the control connection before replying".into());
+            let mut raw = Vec::new();
+            loop {
+                self.reader
+                    .get_ref()
+                    .set_read_timeout(timeout()?)
+                    .map_err(|e| e.to_string())?;
+                let bytes = self
+                    .reader
+                    .fill_buf()
+                    .map_err(|err| format!("could not read Tor's reply: {err}"))?;
+                if bytes.is_empty() {
+                    return Err("Tor closed the control connection before replying".into());
+                }
+                let end = bytes.iter().position(|&b| b == b'\n');
+                let count = end.map_or(bytes.len(), |i| i + 1);
+                raw.extend_from_slice(&bytes[..count]);
+                self.reader.consume(count);
+                if end.is_some() {
+                    break;
+                }
             }
+            let raw = String::from_utf8(raw).map_err(|_| "invalid Tor reply")?;
             let line = raw.trim_end_matches(['\r', '\n']).to_owned();
             let done = line.len() == 3 || (line.len() > 3 && line.as_bytes()[3] == b' ');
             lines.push(line);
@@ -107,11 +135,15 @@ fn hex_encode(bytes: &[u8]) -> String {
 ///
 /// `password` may be empty; authentication falls back to empty auth and then cookie files.
 pub fn newnym(port: u16, password: &str) -> Result<(), String> {
+    newnym_until(port, password, Instant::now() + Duration::from_secs(60))
+}
+
+pub fn newnym_until(port: u16, password: &str, deadline: Instant) -> Result<(), String> {
     let mut session: Option<Session> = None;
     let mut failures: Vec<String> = Vec::new();
 
     if !password.is_empty() {
-        match Session::connect(port).and_then(|mut s| {
+        match Session::connect(port, deadline).and_then(|mut s| {
             let lines = s.command(&format!("AUTHENTICATE \"{}\"", escape_password(password)))?;
             if reply_ok(&lines) {
                 session = Some(s);
@@ -126,7 +158,7 @@ pub fn newnym(port: u16, password: &str) -> Result<(), String> {
     }
 
     if session.is_none() {
-        match Session::connect(port).and_then(|mut s| {
+        match Session::connect(port, deadline).and_then(|mut s| {
             let lines = s.command("AUTHENTICATE")?;
             if reply_ok(&lines) {
                 session = Some(s);
@@ -141,7 +173,7 @@ pub fn newnym(port: u16, password: &str) -> Result<(), String> {
     }
 
     if session.is_none() {
-        match auth_with_cookie(port) {
+        match auth_with_cookie(port, deadline) {
             Ok(s) => session = Some(s),
             Err(err) => failures.push(format!("cookie auth failed ({err})")),
         }
@@ -168,8 +200,8 @@ pub fn newnym(port: u16, password: &str) -> Result<(), String> {
     }
 }
 
-fn auth_with_cookie(port: u16) -> Result<Session, String> {
-    let mut session = Session::connect(port)?;
+fn auth_with_cookie(port: u16, deadline: Instant) -> Result<Session, String> {
+    let mut session = Session::connect(port, deadline)?;
     let info = session.command("PROTOCOLINFO 1").unwrap_or_default();
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(path) = parse_cookie_file(&info) {
@@ -390,6 +422,27 @@ mod tests {
             },
             path,
         )
+    }
+
+    #[test]
+    fn partial_control_reply_cannot_extend_the_operation_deadline() {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let start = Instant::now();
+        let mut session = Session::connect(port, start + Duration::from_millis(150)).unwrap();
+        let (mut socket, _) = listener.accept().unwrap();
+        let server = thread::spawn(move || {
+            for _ in 0..30 {
+                if socket.write_all(b"2").is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(30));
+            }
+        });
+        assert!(session.command("PROTOCOLINFO 1").is_err());
+        assert!(start.elapsed() < Duration::from_millis(750));
+        drop(session);
+        server.join().unwrap();
     }
 
     #[test]

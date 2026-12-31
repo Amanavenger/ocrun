@@ -53,28 +53,6 @@ pub(crate) enum Usage {
 pub(crate) fn classify(status_ok: bool, text: &str) -> Usage {
     let lower = text.to_lowercase();
     if [
-        "freeusagelimiterror",
-        "free usage limit",
-        "free-usage limit",
-        "free_usage_limit",
-        "freeusagelimit",
-        "free usage reached",
-        "usage limit reached",
-        "daily free limit",
-        "free limit reached",
-        "quota exhausted",
-        "free usage exceeded",
-        "today's free messages",
-        "used today's free",
-    ]
-    .iter()
-    .any(|m| lower.contains(m))
-        || (lower.contains("429")
-            && (lower.contains("free") || lower.contains("quota") || lower.contains("usage limit")))
-    {
-        return Usage::QuotaLimited;
-    }
-    if [
         "freetiererror",
         "free tier error",
         "free-tier error",
@@ -87,6 +65,8 @@ pub(crate) fn classify(status_ok: bool, text: &str) -> Usage {
         "country not supported",
         "unsupported region",
         "unsupported country",
+        "region restricted",
+        "region is not supported",
         "unsupported client",
         "client version",
         "update opencode",
@@ -94,6 +74,16 @@ pub(crate) fn classify(status_ok: bool, text: &str) -> Usage {
         "upgrade to a paid",
         "paid plan required",
         "subscription required",
+        "account suspended",
+        "account disabled",
+        "account is suspended",
+        "account is disabled",
+        "account has been disabled",
+        "account has been suspended",
+        "account blocked",
+        "account is blocked",
+        "account restricted",
+        "account deactivated",
         "fingerprint",
         "invalid client",
         "can only be used from within opencode",
@@ -110,6 +100,9 @@ pub(crate) fn classify(status_ok: bool, text: &str) -> Usage {
         "content_policy",
         "content policy",
         "content-policy",
+        "policy violation",
+        "policy_violation",
+        "blocked by policy",
         "content management policy",
         "content moderation",
         "content_moderation",
@@ -142,11 +135,37 @@ pub(crate) fn classify(status_ok: bool, text: &str) -> Usage {
         return Usage::NonIpRefusal;
     }
     if [
+        "freeusagelimiterror",
+        "free usage limit",
+        "free-usage limit",
+        "free_usage_limit",
+        "freeusagelimit",
+        "free usage reached",
+        "usage limit reached",
+        "daily free limit",
+        "free limit reached",
+        "quota exhausted",
+        "free usage exceeded",
+        "today's free messages",
+        "used today's free",
+    ]
+    .iter()
+    .any(|m| lower.contains(m))
+        || (lower.contains("429")
+            && (lower.contains("free") || lower.contains("quota") || lower.contains("usage limit")))
+    {
+        return Usage::QuotaLimited;
+    }
+    if [
         "ipblocked",
         "ip_blocked",
         "ip blocked",
         "ip address is blocked",
         "ip address has been blocked",
+        "ip is blocked",
+        "ip has been blocked",
+        "ip address is banned",
+        "ip banned",
         "ip reputation",
         "address reputation",
         "reputation block",
@@ -161,8 +180,6 @@ pub(crate) fn classify(status_ok: bool, text: &str) -> Usage {
     ]
     .iter()
     .any(|m| lower.contains(m))
-        || (lower.contains("ip")
-            && (lower.contains("blocked") || lower.contains("banned") || lower.contains("abuse")))
     {
         return Usage::IpBlocked;
     }
@@ -175,23 +192,54 @@ pub(crate) fn classify(status_ok: bool, text: &str) -> Usage {
 pub(crate) fn probe_binary() -> Result<PathBuf, String> {
     resolve_opencode()
 }
-pub(crate) fn run_probe(base: &Path, config: &Config) -> Result<(Usage, String), String> {
-    if let Some(process) = start_ephemeral_tunnel_at(base, config)? {
-        return run_probe_with_upstream(base, config, Some(socks_upstream(process.port())));
+pub(crate) fn probe_policy_allows_accounting(config: &Config) -> bool {
+    let rules = ocrun_egress::bypass::BypassList::from_normalized(config.direct_bypass.clone());
+    if !config.probe_model.starts_with("opencode/") {
+        return config.route_scope == RouteScope::All && rules.is_empty();
     }
-    run_probe_with_upstream(base, config, None)
+    !rules.matches_host("www.cloudflare.com")
+        && !rules.matches_host("opencode.ai")
+        && !rules.patterns().iter().any(|p| p.ends_with(".opencode.ai"))
 }
-pub(crate) fn run_probe_with_upstream(
+
+pub(crate) fn probe_routed(config: &Config, gateway: &Gateway) -> bool {
+    config.routing
+        && probe_policy_allows_accounting(config)
+        && gateway.routes_via_upstream("www.cloudflare.com")
+        && gateway.routes_via_upstream("opencode.ai")
+        && !gateway
+            .direct_bypass()
+            .iter()
+            .any(|p| p.ends_with(".opencode.ai"))
+}
+
+pub(crate) fn run_probe(
     base: &Path,
     config: &Config,
-    upstream: Option<ProxySpec>,
-) -> Result<(Usage, String), String> {
-    let gateway = if config.routing {
-        new_gateway_with_upstream(config, upstream)?
+    live: Option<&Arc<Gateway>>,
+) -> Result<(Usage, Option<TraceInfo>), String> {
+    remaining_budget(PROBE_TIMEOUT)?;
+    let tunnel;
+    let offline;
+    let gateway = match live {
+        Some(gateway) => gateway,
+        None => {
+            tunnel = start_ephemeral_tunnel_at(base, config)?;
+            let upstream = tunnel.as_ref().map(|p| socks_upstream(p.port()));
+            offline =
+                new_gateway_with_upstream(config, upstream)?.ok_or("probe gateway unavailable")?;
+            &offline
+        }
+    };
+    let usage =
+        run_probe_with_proxy_mode(base, config, local_proxy(Some(gateway)), live.is_some())?.0;
+    let trace = if usage != Usage::NonIpRefusal && probe_routed(config, gateway) {
+        trace_gateway_info(Some(gateway), STABLE_TRACE_BUDGET).ok()
     } else {
         None
     };
-    run_probe_with_proxy(base, config, local_proxy(gateway.as_ref()))
+    remaining_budget(PROBE_TIMEOUT)?;
+    Ok((usage, trace))
 }
 pub(crate) struct ProbeReport {
     pub(crate) usage: Usage,
@@ -201,21 +249,18 @@ pub(crate) struct ProbeReport {
 }
 
 pub(crate) fn run_probe_report(base: &Path, config: &Config) -> Result<ProbeReport, String> {
-    let _tunnel = start_ephemeral_tunnel_at(base, config)?;
+    let tunnel = start_ephemeral_tunnel_at(base, config)?;
     let gateway = if config.routing {
-        match _tunnel.as_ref() {
-            Some(process) => {
-                new_gateway_with_upstream(config, Some(socks_upstream(process.port())))?
-            }
-            None => new_gateway(config)?,
-        }
+        new_gateway_with_upstream(config, tunnel.as_ref().map(|p| socks_upstream(p.port())))?
     } else {
         None
     };
     let proxy = local_proxy(gateway.as_ref());
     let (usage, fallback_model) = run_probe_with_proxy(base, config, proxy.clone())?;
     let (trace_v4, trace_v6) = trace_families_using_proxy(proxy.clone(), FAMILY_TRACE_BUDGET);
-    record_usage_with_proxy(base, proxy, usage)?;
+    if gateway.as_ref().is_some_and(|g| probe_routed(config, g)) {
+        record_usage_with_proxy(base, proxy, usage)?;
+    }
     Ok(ProbeReport {
         usage,
         fallback_model,
@@ -232,7 +277,9 @@ pub(crate) fn run_probe_report_via_live_gateway(
     let proxy = local_proxy(Some(gateway));
     let (usage, fallback_model) = run_probe_with_proxy_mode(base, config, proxy.clone(), true)?;
     let (trace_v4, trace_v6) = trace_families_using_proxy(proxy.clone(), FAMILY_TRACE_BUDGET);
-    record_usage_with_proxy(base, proxy, usage)?;
+    if probe_routed(config, gateway) {
+        record_usage_with_proxy(base, proxy, usage)?;
+    }
     Ok(ProbeReport {
         usage,
         fallback_model,
@@ -241,12 +288,19 @@ pub(crate) fn run_probe_report_via_live_gateway(
     })
 }
 
-pub(crate) fn run_probe_via_live_gateway(
+pub(crate) fn probe_candidate(
     base: &Path,
     config: &Config,
     gateway: &Arc<Gateway>,
-) -> Result<(Usage, String), String> {
-    run_probe_with_proxy_mode(base, config, local_proxy(Some(gateway)), true)
+) -> Result<Usage, String> {
+    gateway.set_opencode_only(config.route_scope == RouteScope::OpencodeOnly);
+    gateway.set_direct_bypass(config.direct_bypass.clone());
+    if !probe_routed(config, gateway) {
+        return Err("cannot attribute a direct or bypassed probe to a tunnel".into());
+    }
+    let (usage, _) = run_probe_with_proxy(base, config, local_proxy(Some(gateway)))?;
+    remaining_budget(PROBE_TIMEOUT)?;
+    Ok(usage)
 }
 pub(crate) fn run_probe_with_proxy(
     base: &Path,
@@ -262,6 +316,7 @@ fn run_probe_with_proxy_mode(
     proxy: Option<String>,
     preserve_running_service: bool,
 ) -> Result<(Usage, String), String> {
+    remaining_budget(PROBE_TIMEOUT)?;
     let binary = probe_binary()?;
     static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -299,6 +354,7 @@ fn run_probe_model(
 ) -> Result<(Usage, bool), String> {
     let mut counts = [0u8; 5];
     for _ in 0..3 {
+        remaining_budget(PROBE_TIMEOUT)?;
         let work = root.join(ocrun_egress::pool::new_session_token());
         fs::create_dir_all(&work)
             .map_err(|error| format!("could not create probe work folder: {error}"))?;
@@ -312,18 +368,22 @@ fn run_probe_model(
             .stderr(Stdio::piped());
         engine_env(&mut command, &work)?;
         set_proxy_env(&mut command, proxy.clone());
-        let process = run_timed_output(&mut command, PROBE_TIMEOUT).unwrap_or_default();
-        if is_missing_model_output(&process.text) {
-            return Ok((Usage::Unverified, true));
-        }
+        let process = run_timed_output(&mut command, PROBE_TIMEOUT)?;
+        remaining_budget(PROBE_TIMEOUT)?;
         let usage = if process.timed_out {
             Usage::Unverified
         } else {
             classify(process.status_ok, &process.text)
         };
         let index = usage_index(usage);
+        if usage == Usage::NonIpRefusal {
+            return Ok((usage, false));
+        }
+        if !process.timed_out && is_missing_model_output(&process.text) {
+            return Ok((Usage::Unverified, true));
+        }
         counts[index] += 1;
-        if usage != Usage::Unverified && counts[index] >= 2 {
+        if counts[index] >= 2 {
             break;
         }
     }
@@ -391,9 +451,10 @@ pub(crate) fn run_timed_output(
     cmd: &mut Command,
     timeout: Duration,
 ) -> Result<CapturedProcess, String> {
+    let deadline = Instant::now() + remaining_budget(timeout)?;
     let mut child = cmd
         .spawn()
-        .map_err(|error| format!("could not start OpenCode process: {error}"))?;
+        .map_err(|error| format!("could not start subprocess: {error}"))?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let out_thread = stdout.map(|mut pipe| {
@@ -410,27 +471,29 @@ pub(crate) fn run_timed_output(
             bytes
         })
     });
-    let started = Instant::now();
-    let (status, timed_out) = loop {
+    let (status, mut timed_out) = loop {
         match child.try_wait().map_err(|error| error.to_string())? {
             Some(status) => break (Some(status), false),
-            None if started.elapsed() >= timeout => {
+            None if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let status = child.wait().ok();
                 break (status, true);
             }
-            None => thread::sleep(Duration::from_millis(50)),
+            None => thread::sleep(
+                Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now())),
+            ),
         }
     };
     let mut text = String::new();
-    if let Some(thread) = out_thread
-        && let Ok(bytes) = thread.join()
-    {
-        text.push_str(&String::from_utf8_lossy(&bytes));
-    }
-    if let Some(thread) = err_thread
-        && let Ok(bytes) = thread.join()
-    {
+    for reader in [out_thread, err_thread].into_iter().flatten() {
+        while !reader.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        if !reader.is_finished() {
+            timed_out = true;
+            continue;
+        }
+        let Ok(bytes) = reader.join() else { continue };
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
         }
@@ -453,13 +516,5 @@ pub(crate) fn record_usage_with_proxy(
     let Some(bucket) = bucket_key(&info.ip) else {
         return Ok(());
     };
-    let path = base.join("egress-ledger.json");
-    let mut ledger = Ledger::load(&path);
-    match usage {
-        Usage::Works => ledger.mark_works(&bucket, now_ms()),
-        Usage::QuotaLimited => ledger.mark_quota(&bucket, now_ms()),
-        Usage::IpBlocked => ledger.mark_ip_blocked(&bucket, now_ms()),
-        Usage::NonIpRefusal | Usage::Unverified => ledger.mark_seen(&bucket, now_ms()),
-    }
-    ledger.save(&path)
+    record_bucket_usage(base, &bucket, usage)
 }

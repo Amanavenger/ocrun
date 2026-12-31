@@ -1058,6 +1058,10 @@ fn v2_console_markers_classify_correctly() {
 #[test]
 fn content_policy_and_safety_filter_refusals_classify_as_non_ip_refusal() {
     for sample in [
+        "429 FreeTierError: free usage limit reached",
+        "HTTP 429 free quota: account is suspended",
+        "HTTP 429 free usage: unsupported region",
+        "HTTP 429 free usage: blocked by safety policy",
         "Upstream request failed: [invalid_request_error] Request blocked by content filter: Request blocked by safety: Blocked",
         "Request blocked by content filter",
         "request blocked by safety: Blocked",
@@ -1101,6 +1105,260 @@ fn content_policy_and_safety_filter_refusals_classify_as_non_ip_refusal() {
         Usage::IpBlocked
     );
     assert_eq!(classify(true, "WC_OK"), Usage::Works);
+    assert_eq!(classify(false, "script blocked"), Usage::Unverified);
+    assert_eq!(classify(false, "subscription banned"), Usage::Unverified);
+    assert!(is_non_ip_refusal_error(
+        &failover_probe_works(Usage::NonIpRefusal).unwrap_err()
+    ));
+    assert!(!failover_probe_works(Usage::Unverified).unwrap());
+    assert!(failover_probe_works(Usage::Works).unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn managed_start_rejects_a_greeting_only_socks_listener_and_reaps_child() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        drop(listener.accept().unwrap()); // local bind check
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut hello = [0; 3];
+        socket.read_exact(&mut hello).unwrap();
+        assert_eq!(hello, [5, 1, 0]);
+        socket.write_all(&[5, 0]).unwrap();
+        let mut connect = [0; 5];
+        socket.read_exact(&mut connect).unwrap();
+        assert_eq!(&connect[..4], &[5, 1, 0, 3]);
+        let mut target = vec![0; connect[4] as usize];
+        socket.read_exact(&mut target).unwrap();
+        assert_eq!(target, b"www.cloudflare.com");
+        socket.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+    });
+    let child = Command::new("sleep").arg("30").spawn().unwrap();
+    let pid = child.id();
+    let mut process = ManagedUsque { child, port };
+    let start = Instant::now();
+    let error =
+        wait_for_tunnel(&mut process.child, port, "test", Duration::from_secs(1)).unwrap_err();
+    drop(process);
+    assert!(error.contains("transport verification failed"), "{error}");
+    assert!(start.elapsed() < Duration::from_secs(3));
+    assert!(!is_process_alive(pid));
+    server.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_requires_explicit_direct_and_leaves_rotation_state_untouched() {
+    let profile = OpenCodeContractProfile::new();
+    let base = &profile.base;
+    let mut config = Config {
+        backend: Backend::Ssh,
+        routing: true,
+        ..Config::default()
+    };
+    let auth = engine_dir(base, "data").join("opencode/auth.json");
+    fs::create_dir_all(auth.parent().unwrap()).unwrap();
+    fs::write(&auth, r#"{"opencode":{"token":"test"}}"#).unwrap();
+    assert!(
+        startup_route(base, &config)
+            .err()
+            .unwrap()
+            .contains("startup failed")
+    );
+    config.failover_order = vec![FailoverTarget::Ssh, FailoverTarget::Wireguard];
+    assert!(
+        startup_route(base, &config)
+            .err()
+            .unwrap()
+            .contains("exhausted")
+    );
+    config.failover_order.push(FailoverTarget::Direct);
+    let route = startup_route(base, &config).unwrap();
+    assert_eq!(route.failover, Some(FailoverTarget::Direct));
+    assert!(route.upstream.is_none() && route.tunnel.is_none());
+    let socket = base.join("ctl.sock");
+    let stop = Arc::new(AtomicBool::new(false));
+    let gateway = Arc::new(Gateway::start().unwrap());
+    let generation = gateway.set_direct();
+    let control = start_control_with_listener(
+        base.clone(),
+        socket.clone(),
+        stop.clone(),
+        Some(gateway),
+        config,
+        route.failover,
+        Arc::new(Mutex::new(ManagedTunnelState::default())),
+        Arc::new(Mutex::new(AutoLimitSnapshot::default())),
+        bind_control_listener(&socket).unwrap(),
+    )
+    .unwrap();
+    let status = ctl_request(&socket, json!({"method":"status"})).unwrap();
+    assert_eq!(status["activeFailover"], "direct");
+    assert!(!auto_rotate_allowed(&status));
+    let response = ctl_request(
+        &socket,
+        json!({"method":"rotate","automatic":true,"generation":generation}),
+    )
+    .unwrap();
+    assert!(response["error"].as_str().unwrap().contains("skipped"));
+    stop.store(true, Ordering::Release);
+    let _ = std::os::unix::net::UnixStream::connect(&socket);
+    control.join().unwrap();
+    assert!(auth.is_file());
+    assert!(!base.join("egress-ledger.json").exists());
+    assert!(read_cooldown(base).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn rotation_deadline_bounds_subprocess_trace_registration_and_further_attempts() {
+    let profile = OpenCodeContractProfile::new();
+    let base = &profile.base;
+    let start = Instant::now();
+    let guard = RotationDeadline::enter(start + Duration::from_millis(250));
+    verify_stable_exit_with(STABLE_TRACE_BUDGET, |left| {
+        assert!(left <= Duration::from_millis(250));
+        Ok(("192.0.2.1".into(), "on".into()))
+    })
+    .unwrap();
+    let mut command = Command::new("sleep");
+    command
+        .arg("30")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    assert!(
+        run_timed_output(&mut command, PROBE_TIMEOUT)
+            .unwrap()
+            .timed_out
+    );
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert_eq!(
+        register_usque(base, &base.join("never.json")).unwrap_err(),
+        ROTATION_TIMEOUT
+    );
+    assert_eq!(
+        run_timed_output(&mut command, PROBE_TIMEOUT).unwrap_err(),
+        ROTATION_TIMEOUT
+    );
+    let mut stats = UsqueRotationStats::default();
+    assert_eq!(
+        run_usque_draw_loop(&mut stats, start, |_, _| panic!("late draw")).unwrap_err(),
+        ROTATION_TIMEOUT
+    );
+    assert!(verify_stable_exit_with(STABLE_TRACE_BUDGET, |_| panic!("late trace")).is_err());
+    assert!(!base.join("egress-ledger.json").exists());
+    assert!(read_cooldown(base).is_none());
+    drop(guard);
+    assert_eq!(remaining_budget(PROBE_TIMEOUT).unwrap(), PROBE_TIMEOUT);
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_cooldown_requires_explicit_registration_throttling() {
+    let profile = OpenCodeContractProfile::new();
+    let base = &profile.base;
+    for name in ["usque", "WARP"] {
+        for text in [
+            "connection refused",
+            "network is unreachable",
+            "permission denied",
+            "missing file /tmp/429",
+            "HTTP 4290",
+            "HTTP 500",
+            "no space left on device",
+        ] {
+            let output = CapturedProcess {
+                text: text.into(),
+                ..Default::default()
+            };
+            assert!(check_registration(base, name, &output).is_err());
+            assert!(read_cooldown(base).is_none());
+        }
+        let timeout = CapturedProcess {
+            timed_out: true,
+            text: "HTTP 429".into(),
+            ..Default::default()
+        };
+        assert!(
+            check_registration(base, name, &timeout)
+                .unwrap_err()
+                .contains("timed out")
+        );
+        assert!(read_cooldown(base).is_none());
+        for text in [
+            "HTTP 429",
+            "status code: 429",
+            "Too Many Requests",
+            "rate-limit exceeded",
+        ] {
+            let before = now_ms();
+            let output = CapturedProcess {
+                text: text.into(),
+                ..Default::default()
+            };
+            assert!(
+                check_registration(base, name, &output)
+                    .unwrap_err()
+                    .contains("rate limited")
+            );
+            let until = read_cooldown(base).unwrap();
+            assert!((before..=now_ms()).contains(&(until - 45 * 60_000)));
+            for backend in [FailoverTarget::Usque, FailoverTarget::Warp] {
+                assert!(failover_target_cooling(base, backend, before));
+            }
+            fs::remove_file(base.join("rotation-cooldown.json")).unwrap();
+        }
+    }
+}
+
+#[test]
+fn direct_custom_or_bypassed_probes_cannot_update_tunnel_buckets() {
+    let mut config = Config {
+        routing: true,
+        backend: Backend::Ssh,
+        ..Config::default()
+    };
+    let gateway = new_gateway_with_upstream(&config, Some(socks_upstream(43210)))
+        .unwrap()
+        .unwrap();
+    assert!(probe_routed(&config, &gateway));
+    gateway.set_direct_bypass(vec![".cloudflare.com".into()]);
+    assert!(!probe_routed(&config, &gateway));
+    gateway.set_direct_bypass(vec![]);
+    for rule in [
+        "opencode.ai",
+        "*.opencode.ai",
+        "api.opencode.ai",
+        "www.cloudflare.com",
+    ] {
+        config.direct_bypass = vec![rule.into()];
+        assert!(!probe_routed(&config, &gateway));
+    }
+    config.direct_bypass = vec![".bypassed.sh".into()];
+    assert!(probe_routed(&config, &gateway));
+    config.probe_model = "openai/custom".into();
+    assert!(!probe_routed(&config, &gateway));
+    config.probe_model = DEFAULT_MODEL.into();
+    gateway.set_direct();
+    assert!(!probe_routed(&config, &gateway));
+}
+
+#[test]
+fn watcher_skips_routing_off_direct_failover_and_bypassed_probes() {
+    let mut status = json!({"ok":true,"routing":true,"port":10000,"activeFailover":"ssh"});
+    assert!(auto_rotate_allowed(&status));
+    status["activeFailover"] = json!("direct");
+    assert!(!auto_rotate_allowed(&status));
+    status["activeFailover"] = Value::Null;
+    status["routing"] = json!(false);
+    assert!(!auto_rotate_allowed(&status));
+    status["routing"] = json!(true);
+    status["probeRouted"] = json!(false);
+    assert!(!auto_rotate_allowed(&status));
 }
 
 #[test]
@@ -1330,7 +1588,7 @@ fn ctl_swap_advances_route_without_dropping_an_active_connection() {
     .unwrap();
     assert!(response["ok"].as_bool().unwrap_or(false));
     assert_eq!(gateway.generation(), 2);
-    assert_eq!(gateway.old_connection_count(), 1);
+    assert_eq!(gateway.old_connection_count(), 0);
     client.write_all(b"after").unwrap();
     let mut second = [0u8; 5];
     client.read_exact(&mut second).unwrap();
@@ -1402,7 +1660,7 @@ fn purge_isolated_identity_keeps_paid_provider_keys_and_global_state() {
 fn quota_log_matcher_matches_real_v2_fixtures_and_rejects_false_positives() {
     let tp1 = r#"timestamp=2026-12-27T06:00:40.078Z level=ERROR run=065d6799 message="Failed to drain Session" cause="AI.Error: Free usage limit reached. ... [cause]: AI.Error.QuotaExceeded: Free usage limit reached..." role=server sessionID=ses_1"#;
     let tp2 = r#"timestamp=2026-12-27T10:30:07.444Z level=WARN run=eea50e21 message="background compaction failed" cause="Cause([Fail({\"error\":{\"type\":\"provider.free-limit\",\"status\":429,\"response\":{\"body\":\"{\\\"error\\\":{\\\"type\\\":\\\"FreeUsageLimitError\\\"}}\"}}})])" role=server"#;
-    let tp_ansi = "\u{1b}[31mtimestamp=2026-12-27T10:30:07.444Z \u{1b}[1mlevel=ERROR\u{1b}[0m message=\"failed\" cause=\"\u{1b}[33mAI.Error.QuotaExceeded\u{1b}[0m\"";
+    let tp_ansi = "\u{1b}[31mtimestamp=2026-12-27T10:30:07.444Z \u{1b}[1mlevel=ERROR\u{1b}[0m providerID=opencode message=\"failed\" cause=\"\u{1b}[33mAI.Error.QuotaExceeded\u{1b}[0m\"";
     let tp_unescaped = r#"timestamp=2026-12-27T10:30:07.444Z level=ERROR cause='{"error":{"type":"provider.free-limit"}}'"#;
     let tp_free_usage_unescaped = r#"timestamp=2026-12-27T10:30:07.444Z level=WARN cause='{"error":{"type":"FreeUsageLimitError"}}'"#;
 
@@ -1420,6 +1678,15 @@ fn quota_log_matcher_matches_real_v2_fixtures_and_rejects_false_positives() {
     let fp_free_tier_with_quota = r#"timestamp=2026-12-27T13:48:04.000Z level=ERROR message="FreeTierError: Free usage limit reached (FreeUsageLimitError)" role=server"#;
 
     for line in [
+        "level=ERROR AI.Error.QuotaExceeded",
+        "level=WARN free usage limit reached",
+        "level=ERROR providerID=bypassed FreeUsageLimitError",
+        "level=WARN providerID=openai AI.Error.QuotaExceeded: free usage limit reached",
+        "level=ERROR providerID=opencode-custom provider.free-limit",
+        "level=ERROR providerID=opencode provider=openai FreeUsageLimitError",
+        r#"level=ERROR cause='{"providerID" : "openai", "error":"FreeUsageLimitError"}'"#,
+        r#"level=ERROR cause="{\"providerID\":\"openai\",\"type\":\"FreeUsageLimitError\"}""#,
+        "level=WARN providerID=opencode 429 free usage limit reached content policy",
         fp1,
         fp2,
         fp3,
@@ -1440,8 +1707,8 @@ fn log_cursor_skips_history_handles_creation_truncation_inode_change_and_partial
     assert!(log.ends_with("engine/data/opencode/log/opencode.log"));
     fs::create_dir_all(log.parent().unwrap()).unwrap();
 
-    let quota_a = "timestamp=1 level=ERROR message=\"AI.Error.QuotaExceeded\"";
-    let quota_b = "timestamp=2 level=WARN message=\"Free usage limit reached\"";
+    let quota_a = "timestamp=1 level=ERROR providerID=opencode message=\"AI.Error.QuotaExceeded\"";
+    let quota_b = "timestamp=2 level=WARN providerID=opencode message=\"Free usage limit reached\"";
 
     // File does not exist at startup -> reads from byte 0 once created.
     let mut created_cursor = LogCursor::at_eof(&log);
@@ -1796,8 +2063,7 @@ fn auto_limit_normalizes_and_records_interrupted_rotating_state() {
     .unwrap();
 
     thread::sleep(Duration::from_millis(100));
-    let quota_line =
-        r#"timestamp=2026-12-27T06:00:40.078Z level=ERROR message="AI.Error.QuotaExceeded""#;
+    let quota_line = r#"timestamp=2026-12-27T06:00:40.078Z level=ERROR providerID=opencode message="AI.Error.QuotaExceeded""#;
     fs::write(&log, format!("{quota_line}\n")).unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(4);
@@ -2229,7 +2495,7 @@ fn auto_limit_restores_persisted_cooldown_and_backoff_across_restarts() {
 
     fs::write(
         &log,
-        "timestamp=2026-12-27T06:00:40.078Z level=ERROR message=\"AI.Error.QuotaExceeded\"\n",
+        "timestamp=2026-12-27T06:00:40.078Z level=ERROR providerID=opencode message=\"AI.Error.QuotaExceeded\"\n",
     )
     .unwrap();
     thread::sleep(Duration::from_millis(2400));
@@ -4169,6 +4435,30 @@ fn direct_bypass_config_cli_status_and_live_ctl_hot_update() {
     // Legacy egress.json without directBypass deserializes with empty list.
     let legacy: Config = serde_json::from_str(r#"{"backend":"usque","routing":true}"#).unwrap();
     assert!(legacy.direct_bypass.is_empty());
+    assert_eq!(legacy.route_scope, RouteScope::OpencodeOnly);
+    for value in ["all", "opencode"] {
+        let cli = Cli::try_parse_from(["ocrun", "routing", "scope", value]).unwrap();
+        let Some(Commands::Routing {
+            command: RoutingCommand::Scope { scope },
+        }) = cli.command
+        else {
+            panic!("expected scope")
+        };
+        let saved = serde_json::to_value(Config {
+            route_scope: scope,
+            ..Config::default()
+        })
+        .unwrap();
+        assert_eq!(saved["routeScope"], value);
+        assert_eq!(
+            serde_json::from_value::<Config>(saved).unwrap().route_scope,
+            scope
+        );
+    }
+    assert!(Cli::try_parse_from(["ocrun", "routing", "scope", "unknown"]).is_err());
+    for value in ["on", "off"] {
+        assert!(Cli::try_parse_from(["ocrun", "routing", value]).is_ok());
+    }
 
     // CLI parsing (hyphenated patterns flow into normalizer).
     assert!(Cli::try_parse_from(["ocrun", "bypass", "add", "*.example.com"]).is_ok());
@@ -4227,6 +4517,9 @@ fn direct_bypass_config_cli_status_and_live_ctl_hot_update() {
         profiles_remote_cached: 0,
     };
     let (data, text) = status_outputs(&reloaded, &details);
+    assert_eq!(data["routeScope"], "opencode");
+    assert!(text.contains("route scope: opencode\n"));
+    assert!(!gateway.routes_via_upstream("api.openai.com"));
     assert_eq!(
         data["directBypass"],
         json!([".bypassed.sh", "api.exact.sh"])
@@ -4258,6 +4551,36 @@ fn direct_bypass_config_cli_status_and_live_ctl_hot_update() {
         )
         .unwrap();
 
+        assert_eq!(
+            push_live_policy(
+                &base,
+                json!({"method":"set_scope","routeScope":"all"}),
+                CTL_TIMEOUT
+            )
+            .unwrap(),
+            LiveBypassSync::Applied
+        );
+        assert!(gateway.routes_via_upstream("api.openai.com"));
+        assert!(!gateway.routes_via_upstream("bypassed.sh"));
+        let live = ctl_request(&socket, json!({"method":"status"})).unwrap();
+        let (data, text) = status_outputs(
+            &reloaded,
+            &StatusDetails {
+                live: Some(&live),
+                ..details
+            },
+        );
+        assert_eq!(data["routeScope"], "all");
+        assert!(text.contains("route scope: all\n"));
+        assert!(
+            push_live_policy(
+                &base,
+                json!({"method":"set_scope","routeScope":"other"}),
+                CTL_TIMEOUT
+            )
+            .is_err()
+        );
+        assert!(gateway.routes_via_upstream("api.openai.com"));
         let next = vec!["*.New.SH.".into(), "api.new.sh".into(), ".new.sh".into()];
         assert_eq!(
             push_live_bypass_with_timeout(&base, &next, CTL_TIMEOUT).unwrap(),

@@ -50,14 +50,14 @@ pub(crate) fn rotate_proxy_pool(
     if !active.is_empty() {
         let mut current = config.clone();
         current.routing = true;
-        let usage = run_probe(base, &current)?.0;
+        let (usage, trace) = run_probe(base, &current, None)?;
         if usage == Usage::NonIpRefusal {
             return Err(
                 "the provider refused free usage for a non-IP reason; rotation stopped".into(),
             );
         }
-        if let Ok(ip) = trace_ip(&current)
-            && let Some(bucket) = bucket_key(&ip)
+        if let Some(trace) = trace
+            && let Some(bucket) = bucket_key(&trace.ip)
         {
             old_bucket = Some(bucket.clone());
             match usage {
@@ -80,6 +80,9 @@ pub(crate) fn rotate_proxy_pool(
     let mut non_ip_refusal = false;
     let mut ledger_error = None;
     pool.next_candidates(&active, |candidate| {
+        if remaining_budget(PROBE_TIMEOUT).is_err() {
+            return true;
+        }
         let key = candidate_key(&candidate);
         if ledger.candidate_cooling(&key, now) {
             return false;
@@ -87,7 +90,7 @@ pub(crate) fn rotate_proxy_pool(
         let mut trial = config.clone();
         trial.proxy_active = candidate.clone();
         trial.routing = true;
-        let stable = match verify_stable_exit(&trial, STABLE_TRACE_BUDGET) {
+        let (stable, gateway) = match verify_stable_exit(&trial, STABLE_TRACE_BUDGET) {
             Ok(stable) => stable,
             Err(error) => {
                 cool_candidate_for_stability_error(&mut ledger, &key, now, &error);
@@ -104,9 +107,10 @@ pub(crate) fn rotate_proxy_pool(
         {
             return false;
         }
-        let result = run_probe(base, &trial)
-            .map(|(usage, _)| usage)
-            .unwrap_or(Usage::Unverified);
+        let result = probe_candidate(base, &trial, &gateway).unwrap_or(Usage::Unverified);
+        if remaining_budget(PROBE_TIMEOUT).is_err() {
+            return true;
+        }
         match result {
             Usage::Works => {
                 ledger.mark_candidate_ok(&key);
@@ -132,6 +136,7 @@ pub(crate) fn rotate_proxy_pool(
         }
         selected.is_some() || non_ip_refusal
     });
+    remaining_budget(PROBE_TIMEOUT)?;
     if let Some(err) = ledger_error {
         return Err(err);
     }

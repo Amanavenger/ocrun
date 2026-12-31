@@ -113,15 +113,46 @@ pub(crate) fn is_quota_limit_log_line(raw: &str) -> bool {
     let has_error_or_warn = clean
         .split_whitespace()
         .any(|token| matches!(token, "level=ERROR" | "level=WARN"));
-    if !has_error_or_warn || clean.contains("FreeTierError") {
+    if !has_error_or_warn || classify(false, clean) == Usage::NonIpRefusal {
         return false;
     }
-    clean.contains("AI.Error.QuotaExceeded")
-        || clean.contains("FreeUsageLimitError")
+    let fields = clean.to_ascii_lowercase().replace(['\\', '"', '\''], "");
+    let mut opencode = false;
+    for (start, _) in fields.match_indices("provider") {
+        if fields[..start].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+            continue;
+        }
+        let tail = &fields[start + "provider".len()..];
+        let tail = tail
+            .strip_prefix("id")
+            .or_else(|| tail.strip_prefix("_id"))
+            .unwrap_or(tail);
+        if let Some(value) = tail.trim_start().strip_prefix(['=', ':']) {
+            let provider = value
+                .trim_start()
+                .split(|c: char| c.is_whitespace() || ",;}])".contains(c))
+                .next();
+            if provider != Some("opencode") {
+                return false;
+            }
+            opencode = true;
+        }
+    }
+    let quota = clean.contains("AI.Error.QuotaExceeded");
+    let free = fields.contains("free usage limit reached");
+    clean.contains("FreeUsageLimitError")
         || clean.contains("provider.free-limit")
-        || clean
-            .to_ascii_lowercase()
-            .contains("free usage limit reached")
+        || fields.contains("opencode free usage limit reached")
+        || (quota && free)
+        || (opencode && (quota || free))
+}
+
+pub(crate) fn auto_rotate_allowed(status: &Value) -> bool {
+    status["ok"] == true
+        && status["routing"] == true
+        && status["port"].as_u64().is_some()
+        && status["activeFailover"] != "direct"
+        && status["probeRouted"] != false
 }
 
 pub(crate) struct StopSignal {
@@ -377,10 +408,7 @@ fn run_watcher(
             }
             continue;
         };
-        if status["ok"].as_bool() != Some(true)
-            || status["routing"].as_bool() != Some(true)
-            || status["port"].as_u64().is_none()
-        {
+        if !auto_rotate_allowed(&status) {
             continue;
         }
         let trigger_ms = now_ms();
@@ -395,7 +423,7 @@ fn run_watcher(
         notify_macos("ocrun", "Free quota limit hit — rotating egress route.");
         let rotate_result = ctl_request_interruptible(
             &ctl_path,
-            json!({"method":"rotate","force":false}),
+            json!({"method":"rotate","force":false,"automatic":true,"generation":status["generation"]}),
             CTL_LONG_TIMEOUT,
             &stop,
         );

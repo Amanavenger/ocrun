@@ -240,7 +240,24 @@ fn execute(cli: Cli) -> Result<(), String> {
             println!("backend: {backend}");
             Ok(())
         }
-        Commands::Routing { mode } => routing(&base, &mut config, mode),
+        Commands::Routing { command } => match command {
+            RoutingCommand::On => routing(&base, &mut config, RoutingMode::On),
+            RoutingCommand::Off => routing(&base, &mut config, RoutingMode::Off),
+            RoutingCommand::Scope { scope } => {
+                config.route_scope = scope;
+                save_config(&base, &config)?;
+                let sync = push_live_policy(
+                    &base,
+                    json!({"method":"set_scope","routeScope":scope}),
+                    CTL_TIMEOUT,
+                )?;
+                println!("route scope: {scope}");
+                if sync == LiveBypassSync::Busy {
+                    eprintln!("ocrun: scope saved; live session busy, retry or restart to apply");
+                }
+                Ok(())
+            }
+        },
         Commands::AutoRotate { mode } => {
             config.auto_rotate = matches!(mode, RoutingMode::On);
             save_config(&base, &config)?;

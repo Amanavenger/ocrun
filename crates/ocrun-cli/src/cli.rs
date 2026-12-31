@@ -90,7 +90,8 @@ pub(crate) enum Commands {
         backend: Backend,
     },
     Routing {
-        mode: RoutingMode,
+        #[command(subcommand)]
+        command: RoutingCommand,
     },
     AutoRotate {
         mode: RoutingMode,
@@ -269,6 +270,13 @@ pub(crate) enum ProfileRepoCommand {
         model_prefix: String,
     },
 }
+#[derive(Subcommand)]
+pub(crate) enum RoutingCommand {
+    On,
+    Off,
+    Scope { scope: RouteScope },
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 pub(crate) enum RoutingMode {
     On,

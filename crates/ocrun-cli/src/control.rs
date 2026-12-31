@@ -107,6 +107,7 @@ pub(crate) fn start_control(
         stop,
         gateway,
         config,
+        None,
         managed_tunnels,
         Arc::new(Mutex::new(AutoLimitSnapshot::default())),
         listener,
@@ -121,6 +122,7 @@ pub(crate) fn start_control_with_listener(
     stop: Arc<AtomicBool>,
     gateway: Option<Arc<Gateway>>,
     config: Config,
+    mut active_failover: Option<FailoverTarget>,
     managed_tunnels: Arc<Mutex<ManagedTunnelState>>,
     auto_limit: Arc<Mutex<AutoLimitSnapshot>>,
     claimed: ClaimedControlListener,
@@ -133,7 +135,6 @@ pub(crate) fn start_control_with_listener(
     let thread = thread::Builder::new().name("ocrun-control".into()).spawn(move || {
         let _lock_file = lock_file;
         let mut live_config = config;
-        let mut active_failover: Option<FailoverTarget> = None;
         while !stop.load(Ordering::Acquire) {
             let (stream, _) = match listener.accept() {
                 Ok(accepted) => accepted,
@@ -211,7 +212,18 @@ pub(crate) fn start_control_with_listener(
                                     })
                                     .unwrap_or(false)
                             });
-                        json!({"ok":true,"backend":live_config.backend.to_string(),"routing":live_config.routing,"generation":gateway.as_ref().map_or(0, |g| g.generation()),"connections":gateway.as_ref().map_or(0, |g| g.connection_count()),"oldConnections":gateway.as_ref().map_or(0, |g| g.old_connection_count()),"port":gateway.as_ref().map(|g| g.port()),"usqueAlive":usque_alive,"sshAlive":ssh_alive,"wireproxyAlive":wireproxy_alive,"activeFailover":active_failover,"autoRotate":auto_rotate,"directBypass":live_config.direct_bypass})
+                        let probe_routed = gateway.as_ref().is_some_and(|g| probe_routed(&live_config, g));
+                        json!({"ok":true,"backend":live_config.backend.to_string(),"routing":live_config.routing,"routeScope":live_config.route_scope,"probeRouted":probe_routed,"generation":gateway.as_ref().map_or(0, |g| g.generation()),"connections":gateway.as_ref().map_or(0, |g| g.connection_count()),"oldConnections":gateway.as_ref().map_or(0, |g| g.old_connection_count()),"port":gateway.as_ref().map(|g| g.port()),"usqueAlive":usque_alive,"sshAlive":ssh_alive,"wireproxyAlive":wireproxy_alive,"activeFailover":active_failover,"autoRotate":auto_rotate,"directBypass":live_config.direct_bypass})
+                    },
+                    "set_scope" => match serde_json::from_value::<RouteScope>(request["routeScope"].clone()) {
+                        Ok(scope) => {
+                            if let Some(g) = &gateway {
+                                g.set_opencode_only(scope == RouteScope::OpencodeOnly);
+                            }
+                            live_config.route_scope = scope;
+                            json!({"ok":true,"routeScope":scope})
+                        }
+                        Err(_) => json!({"ok":false,"error":"invalid route scope"}),
                     },
                     "set_bypass" => {
                         let raw_patterns: Vec<String> = request["patterns"]
@@ -243,7 +255,7 @@ pub(crate) fn start_control_with_listener(
                             json!({"ok":true,"generation":generation})
                         }
                         Some(g) if request["upstream"].as_str() == Some("managed") && live_config.backend == Backend::Usque => {
-                            match apply_managed_usque_swap(&mut live_config, g, &managed_tunnels) {
+                            match apply_managed_usque_swap(&base, &mut live_config, g, &managed_tunnels) {
                                 Ok(generation) => {
                                     active_failover = None;
                                     json!({"ok":true,"generation":generation})
@@ -317,24 +329,33 @@ pub(crate) fn start_control_with_listener(
                             Err(error) => json!({"ok":false,"error":error}),
                         }
                     },
-                    "rotate" => match rotate_impl_with_failover(
-                        &base,
-                        &mut live_config,
-                        None,
-                        request["force"].as_bool().unwrap_or(false),
-                        gateway.as_ref(),
-                        Some(&managed_tunnels),
-                        active_failover,
-                    ) {
-                        Ok(outcome) => {
-                            active_failover = outcome.active_failover;
-                            rotation_control_response(
-                                live_config.backend,
-                                gateway.as_ref().map_or(0, |g| g.generation()),
-                                outcome,
-                            )
+                    "rotate" if request["automatic"] == true && (active_failover == Some(FailoverTarget::Direct)
+                        || !gateway.as_ref().is_some_and(|g| probe_routed(&live_config, g)
+                            && request["generation"] == g.generation())) => {
+                        json!({"ok":false,"error":"automatic rotation skipped: route changed or direct"})
+                    }
+                    "rotate" => {
+                        let mut trial = live_config.clone();
+                        match rotate_impl_with_failover(
+                            &base,
+                            &mut trial,
+                            None,
+                            request["force"].as_bool().unwrap_or(false),
+                            gateway.as_ref(),
+                            Some(&managed_tunnels),
+                            active_failover,
+                        ) {
+                            Ok(outcome) => {
+                                live_config = trial;
+                                active_failover = outcome.active_failover;
+                                rotation_control_response(
+                                    live_config.backend,
+                                    gateway.as_ref().map_or(0, |g| g.generation()),
+                                    outcome,
+                                )
+                            }
+                            Err(error) => json!({"ok":false,"error":error}),
                         }
-                        Err(error) => json!({"ok":false,"error":error}),
                     },
                     _ => json!({"ok":false,"error":"unknown method"}),
                 };
@@ -462,18 +483,26 @@ pub(crate) fn push_live_bypass_with_timeout(
     patterns: &[String],
     timeout: Duration,
 ) -> Result<LiveBypassSync, String> {
-    match ctl_request_classified(
-        &base.join("ctl.sock"),
+    push_live_policy(
+        base,
         json!({"method":"set_bypass","patterns":patterns}),
         timeout,
-    ) {
+    )
+}
+
+pub(crate) fn push_live_policy(
+    base: &Path,
+    request: Value,
+    timeout: Duration,
+) -> Result<LiveBypassSync, String> {
+    match ctl_request_classified(&base.join("ctl.sock"), request, timeout) {
         Ok(response) => {
             if response["ok"].as_bool() == Some(true) {
                 Ok(LiveBypassSync::Applied)
             } else {
                 Err(response["error"]
                     .as_str()
-                    .unwrap_or("live bypass update failed")
+                    .unwrap_or("live routing update failed")
                     .to_owned())
             }
         }
@@ -619,6 +648,7 @@ pub(crate) fn rotate_with_force(
 }
 
 fn apply_managed_usque_swap(
+    base: &Path,
     live_config: &mut Config,
     gateway: &Arc<Gateway>,
     managed_tunnels: &Arc<Mutex<ManagedTunnelState>>,
@@ -631,7 +661,7 @@ fn apply_managed_usque_swap(
             if !proc.is_alive() {
                 guard.active.take();
                 None
-            } else if usque_socks_ready(SocketAddr::from((Ipv4Addr::LOCALHOST, proc.port))) {
+            } else if verify_tunnel(proc.port, Duration::from_secs(4)).is_ok() {
                 Some(proc.port)
             } else {
                 None
@@ -648,7 +678,8 @@ fn apply_managed_usque_swap(
     let port = match reuse_port {
         Some(port) => port,
         None => {
-            let started = start_usque(&usque_config_path(live_config), free_loopback_port()?)?;
+            let started =
+                start_usque(base, &usque_config_path(live_config), free_loopback_port()?)?;
             swap_live_usque_route(gateway, &mut guard, started)
         }
     };
@@ -674,7 +705,7 @@ fn apply_managed_ssh_swap(
             if !proc.is_alive() {
                 guard.active.take();
                 None
-            } else if usque_socks_ready(SocketAddr::from((Ipv4Addr::LOCALHOST, proc.port))) {
+            } else if verify_tunnel(proc.port, Duration::from_secs(4)).is_ok() {
                 Some(proc.port)
             } else {
                 None
@@ -726,7 +757,7 @@ fn apply_managed_wireproxy_swap(
                 if !proc.is_alive() {
                     guard.active.take();
                     None
-                } else if usque_socks_ready(SocketAddr::from((Ipv4Addr::LOCALHOST, proc.port))) {
+                } else if verify_tunnel(proc.port, Duration::from_secs(4)).is_ok() {
                     Some(proc.port)
                 } else {
                     None
@@ -805,6 +836,7 @@ pub(crate) fn swap_live_route(
     } else {
         None
     };
+    remaining_budget(Duration::MAX)?;
     if let Some(gateway) = live {
         if let Some(spec) = upstream {
             gateway.set_upstream(spec);

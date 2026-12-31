@@ -266,9 +266,19 @@ pub(crate) fn free_loopback_port() -> Result<u16, String> {
         .map(|address| address.port())
         .map_err(|e| e.to_string())
 }
-pub(crate) fn register_usque(config_path: &Path) -> Result<(), String> {
-    if config_path.exists() {
+pub(crate) fn register_usque(base: &Path, config_path: &Path) -> Result<(), String> {
+    remaining_budget(Duration::MAX)?;
+    if config_path
+        .try_exists()
+        .map_err(|e| format!("could not check usque config: {e}"))?
+    {
         return Ok(());
+    }
+    if let Some(until) = read_cooldown(base).filter(|until| *until > now_ms()) {
+        return Err(format!(
+            "usque registration is cooling down until {}",
+            local_datetime(until)
+        ));
     }
     let parent = config_path
         .parent()
@@ -277,24 +287,21 @@ pub(crate) fn register_usque(config_path: &Path) -> Result<(), String> {
         .map_err(|e| format!("could not create usque config directory: {e}"))?;
     set_private_dir(parent);
     let binary = resolve_usque()?;
-    let output = match Command::new(binary)
-        .arg("-c")
-        .arg(config_path)
-        .args(["register", "-a"])
-        .stdin(Stdio::null())
-        .output()
-    {
-        Ok(output) => output,
-        Err(err) => return Err(format!("could not run usque registration: {err}")),
-    };
-    if !output.status.success() {
+    let output = run_timed_output(
+        Command::new(binary)
+            .arg("-c")
+            .arg(config_path)
+            .args(["register", "-a"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+        Duration::from_secs(15),
+    )
+    .map_err(|e| format!("could not run usque registration: {e}"))?;
+    if let Err(error) = check_registration(base, "usque", &output) {
         let _ = fs::remove_file(config_path);
-        let details = format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        return Err(format!("usque registration failed: {}", details.trim()));
+        remaining_budget(Duration::MAX)?;
+        return Err(error);
     }
     if !config_path.is_file() {
         return Err("usque registration succeeded but did not create its config file".into());
@@ -302,21 +309,53 @@ pub(crate) fn register_usque(config_path: &Path) -> Result<(), String> {
     set_private(config_path);
     Ok(())
 }
-pub(crate) fn usque_socks_ready(address: SocketAddr) -> bool {
-    let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_millis(150)) else {
-        return false;
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(150)));
-    if stream.write_all(&[5, 1, 0]).is_err() {
-        return false;
-    }
-    let mut response = [0; 2];
-    stream.read_exact(&mut response).is_ok() && response == [5, 0]
+pub(crate) fn verify_tunnel(port: u16, timeout: Duration) -> Result<(), String> {
+    let budget = remaining_budget(timeout.min(Duration::from_secs(4)))?;
+    trace_with_upstream(&socks_upstream(port), budget)
+        .map(|_| ())
+        .map_err(|e| format!("tunnel transport verification failed: {e}"))
 }
-pub(crate) fn start_usque(config_path: &Path, port: u16) -> Result<ManagedUsque, String> {
-    register_usque(config_path)?;
+
+pub(crate) fn wait_for_tunnel(
+    child: &mut Child,
+    port: u16,
+    name: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    let deadline = Instant::now() + remaining_budget(timeout)?;
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    loop {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|e| format!("could not check {name}: {e}"))?
+        {
+            return Err(format!("{name} exited before readiness ({status})"));
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(format!("{name} did not become ready before timeout"));
+        }
+        if TcpStream::connect_timeout(&address, left.min(Duration::from_millis(150))).is_ok() {
+            verify_tunnel(port, deadline.saturating_duration_since(Instant::now()))
+                .map_err(|e| format!("{name}: {e}"))?;
+            return match child.try_wait() {
+                Ok(None) => Ok(()),
+                _ => Err(format!("{name} exited during transport verification")),
+            };
+        }
+        thread::sleep(
+            Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())),
+        );
+    }
+}
+pub(crate) fn start_usque(
+    base: &Path,
+    config_path: &Path,
+    port: u16,
+) -> Result<ManagedUsque, String> {
+    register_usque(base, config_path)?;
     let binary = resolve_usque()?;
+    remaining_budget(Duration::MAX)?;
     let child = Command::new(binary)
         .arg("-c")
         .arg(config_path)
@@ -328,26 +367,8 @@ pub(crate) fn start_usque(config_path: &Path, port: u16) -> Result<ManagedUsque,
         .spawn()
         .map_err(|e| format!("could not start usque SOCKS proxy: {e}"))?;
     let mut process = ManagedUsque { child, port };
-    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if usque_socks_ready(address) {
-            return Ok(process);
-        }
-        if let Some(status) = process
-            .child
-            .try_wait()
-            .map_err(|e| format!("could not check usque process: {e}"))?
-        {
-            return Err(format!(
-                "usque SOCKS proxy exited before listening ({status})"
-            ));
-        }
-        if Instant::now() >= deadline {
-            return Err("usque SOCKS proxy did not listen within 10 seconds".into());
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
+    wait_for_tunnel(&mut process.child, port, "usque", Duration::from_secs(10))?;
+    Ok(process)
 }
 pub(crate) fn usque_upstream(port: u16) -> ProxySpec {
     ProxySpec::parse(&format!("socks5h://127.0.0.1:{port}")).expect("loopback SOCKS URL is valid")
@@ -455,7 +476,7 @@ where
 {
     while stats.can_continue(started.elapsed()) {
         let attempt = stats.draws;
-        let remaining = USQUE_ROTATION_BUDGET.saturating_sub(started.elapsed());
+        let remaining = remaining_budget(USQUE_ROTATION_BUDGET.saturating_sub(started.elapsed()))?;
         stats.draws += 1;
         match attempt_draw(attempt, remaining)? {
             UsqueDrawOutcome::Promoted => return Ok(true),
@@ -499,10 +520,8 @@ pub(crate) fn rotate_usque(
     if live.is_some() && managed.is_none() {
         return Err("live usque rotation requires ownership of its managed process".into());
     }
-    let current_usage = match live {
-        Some(gateway) => run_probe_via_live_gateway(base, config, gateway)?.0,
-        None => run_probe(base, config)?.0,
-    };
+    let rotation_started = Instant::now();
+    let (current_usage, current_trace) = run_probe(base, config, live)?;
     if current_usage == Usage::NonIpRefusal {
         return Err(
             "the provider refused free usage for a non-IP reason; usque rotation stopped".into(),
@@ -511,10 +530,6 @@ pub(crate) fn rotate_usque(
     if current_usage == Usage::Works && !force_rotation {
         return Ok(false);
     }
-    let current_trace = match live {
-        Some(gateway) => trace_gateway_info(Some(gateway), Duration::from_secs(15)).ok(),
-        None => trace_report_info(config).ok(),
-    };
     let mut previous_ip = current_trace.as_ref().map(|info| info.ip.clone());
     let old_bucket = current_trace.as_ref().and_then(|info| bucket_key(&info.ip));
     if force_rotation && old_bucket.is_none() {
@@ -546,20 +561,18 @@ pub(crate) fn rotate_usque(
     fs::create_dir_all(target_parent)
         .map_err(|e| format!("could not create usque config directory: {e}"))?;
     set_private_dir(target_parent);
-    let rotation_started = Instant::now();
-
     if target_config.exists()
         && let (Some(gateway), Some(owner), Some(old_bucket)) =
             (live, managed, old_bucket.as_deref())
     {
         stats.draws += 1;
-        match start_usque(&target_config, free_loopback_port()?) {
+        match start_usque(base, &target_config, free_loopback_port()?) {
             Ok(candidate) => {
                 let upstream = usque_upstream(candidate.port);
                 let trace_budget = STABLE_TRACE_BUDGET
                     .min(USQUE_ROTATION_BUDGET.saturating_sub(rotation_started.elapsed()));
                 match verify_stable_exit_with_upstream(&upstream, trace_budget) {
-                    Ok(stable) if warp_active(&stable.warp) => {
+                    Ok((stable, probe_gateway)) if warp_active(&stable.warp) => {
                         let (ip, warp, bucket, colo) =
                             (stable.ip, stable.warp, stable.bucket, stable.colo);
                         if colo.is_some() {
@@ -568,18 +581,15 @@ pub(crate) fn rotate_usque(
                         if bucket != old_bucket
                             && ledger.bucket_cooling_reason(&bucket, now_ms()).is_none()
                         {
-                            let mut trial = config.clone();
-                            trial.usque_port = candidate.port;
                             let mut probe_error = None;
-                            let usage =
-                                match run_probe_with_upstream(base, &trial, Some(upstream.clone()))
-                                {
-                                    Ok((usage, _)) => usage,
-                                    Err(error) => {
-                                        probe_error = Some(error);
-                                        Usage::Unverified
-                                    }
-                                };
+                            let usage = match probe_candidate(base, config, &probe_gateway) {
+                                Ok(usage) => usage,
+                                Err(error) => {
+                                    remaining_budget(PROBE_TIMEOUT)?;
+                                    probe_error = Some(error);
+                                    Usage::Unverified
+                                }
+                            };
                             if usage == Usage::NonIpRefusal {
                                 return Err("the provider refused free usage for a non-IP reason; usque rotation stopped".into());
                             }
@@ -619,7 +629,7 @@ pub(crate) fn rotate_usque(
                                 Some("usque reconnect returned a cooling IP bucket".into());
                         }
                     }
-                    Ok(stable) => {
+                    Ok((stable, _)) => {
                         if stable.colo.is_some() {
                             stats.last_colo = stable.colo;
                         }
@@ -655,19 +665,16 @@ pub(crate) fn rotate_usque(
         ));
         let _ = fs::remove_file(&temp_config);
         let _cleanup = TempFileCleanup(temp_config.clone());
-        if let Err(err) = register_usque(&temp_config) {
-            write_cooldown(base, now_ms().saturating_add(45 * 60_000_i64))?;
-            return Err(err);
-        }
-        let candidate = match start_usque(&temp_config, free_loopback_port()?) {
+        register_usque(base, &temp_config)?;
+        let candidate = match start_usque(base, &temp_config, free_loopback_port()?) {
             Ok(process) => process,
             Err(err) => return Ok(UsqueDrawOutcome::TraceFailed(err)),
         };
         let upstream = usque_upstream(candidate.port);
-        let stable =
+        let (stable, probe_gateway) =
             match verify_stable_exit_with_upstream(&upstream, STABLE_TRACE_BUDGET.min(remaining)) {
-                Ok(stable) if warp_active(&stable.warp) => stable,
-                Ok(stable) => {
+                Ok((stable, gateway)) if warp_active(&stable.warp) => (stable, gateway),
+                Ok((stable, _)) => {
                     return Ok(UsqueDrawOutcome::TraceFailed(format!(
                         "Cloudflare trace reported warp={}{}",
                         stable.warp,
@@ -698,9 +705,7 @@ pub(crate) fn rotate_usque(
                 ),
             });
         }
-        let mut trial = config.clone();
-        trial.usque_port = candidate.port;
-        let usage = run_probe_with_upstream(base, &trial, Some(upstream))?.0;
+        let usage = probe_candidate(base, config, &probe_gateway)?;
         match usage {
             Usage::Works => {
                 ledger.mark_works(&bucket, now_ms());
@@ -764,13 +769,13 @@ pub(crate) fn activate_usque_for_failover(
 
     if target_config.exists() {
         stats.draws += 1;
-        match start_usque(&target_config, free_loopback_port()?) {
+        match start_usque(base, &target_config, free_loopback_port()?) {
             Ok(candidate) => {
                 let upstream = usque_upstream(candidate.port);
                 let budget = STABLE_TRACE_BUDGET
                     .min(USQUE_ROTATION_BUDGET.saturating_sub(rotation_started.elapsed()));
                 match verify_stable_exit_with_upstream(&upstream, budget) {
-                    Ok(stable) if warp_active(&stable.warp) => {
+                    Ok((stable, probe_gateway)) if warp_active(&stable.warp) => {
                         if stable.colo.is_some() {
                             stats.last_colo = stable.colo.clone();
                         }
@@ -779,11 +784,7 @@ pub(crate) fn activate_usque_for_failover(
                             .bucket_cooling_reason(&stable.bucket, now_ms())
                             .is_none()
                         {
-                            let mut trial = config.clone();
-                            trial.backend = Backend::Usque;
-                            trial.routing = true;
-                            trial.usque_port = candidate.port;
-                            let usage = run_probe_with_upstream(base, &trial, Some(upstream))?.0;
+                            let usage = probe_candidate(base, config, &probe_gateway)?;
                             match usage {
                                 Usage::Works => {
                                     ledger.mark_works(&stable.bucket, now_ms());
@@ -829,7 +830,7 @@ pub(crate) fn activate_usque_for_failover(
                             stats.skipped_duplicate_or_cooling += 1;
                         }
                     }
-                    Ok(stable) => {
+                    Ok((stable, _)) => {
                         stats.trace_or_start_failures += 1;
                         stats.last_error =
                             Some(format!("Cloudflare trace reported warp={}", stable.warp));
@@ -862,19 +863,16 @@ pub(crate) fn activate_usque_for_failover(
         ));
         let _ = fs::remove_file(&temp_config);
         let _cleanup = TempFileCleanup(temp_config.clone());
-        if let Err(err) = register_usque(&temp_config) {
-            write_cooldown(base, now_ms().saturating_add(45 * 60_000_i64))?;
-            return Err(err);
-        }
-        let candidate = match start_usque(&temp_config, free_loopback_port()?) {
+        register_usque(base, &temp_config)?;
+        let candidate = match start_usque(base, &temp_config, free_loopback_port()?) {
             Ok(process) => process,
             Err(err) => return Ok(UsqueDrawOutcome::TraceFailed(err)),
         };
         let upstream = usque_upstream(candidate.port);
-        let stable =
+        let (stable, probe_gateway) =
             match verify_stable_exit_with_upstream(&upstream, STABLE_TRACE_BUDGET.min(remaining)) {
-                Ok(stable) if warp_active(&stable.warp) => stable,
-                Ok(stable) => {
+                Ok((stable, gateway)) if warp_active(&stable.warp) => (stable, gateway),
+                Ok((stable, _)) => {
                     return Ok(UsqueDrawOutcome::TraceFailed(format!(
                         "Cloudflare trace reported warp={}{}",
                         stable.warp,
@@ -896,11 +894,7 @@ pub(crate) fn activate_usque_for_failover(
                 ),
             });
         }
-        let mut trial = config.clone();
-        trial.backend = Backend::Usque;
-        trial.routing = true;
-        trial.usque_port = candidate.port;
-        let usage = run_probe_with_upstream(base, &trial, Some(upstream))?.0;
+        let usage = probe_candidate(base, config, &probe_gateway)?;
         match usage {
             Usage::Works => {
                 ledger.mark_works(&bucket, now_ms());

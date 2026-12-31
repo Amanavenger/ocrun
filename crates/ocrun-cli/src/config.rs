@@ -30,6 +30,25 @@ fn default_max_rotations_per_hour() -> u32 {
 pub(crate) const CTL_TIMEOUT: Duration = Duration::from_secs(8);
 pub(crate) const CTL_LONG_TIMEOUT: Duration = Duration::from_secs(300);
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, ValueEnum, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum RouteScope {
+    #[default]
+    #[serde(rename = "opencode")]
+    #[value(name = "opencode")]
+    OpencodeOnly,
+    All,
+}
+
+impl std::fmt::Display for RouteScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::OpencodeOnly => "opencode",
+            Self::All => "all",
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, ValueEnum, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Backend {
@@ -163,6 +182,8 @@ pub(crate) fn format_failover_order(order: &[FailoverTarget]) -> String {
 pub(crate) struct Config {
     pub(crate) backend: Backend,
     pub(crate) routing: bool,
+    #[serde(default)]
+    pub(crate) route_scope: RouteScope,
     pub(crate) proxy_pool: String,
     pub(crate) proxy_active: String,
     pub(crate) tor_port: u16,
@@ -201,6 +222,7 @@ impl Default for Config {
         Self {
             backend: Backend::Warp,
             routing: false,
+            route_scope: RouteScope::default(),
             proxy_pool: String::new(),
             proxy_active: String::new(),
             tor_port: 9051,

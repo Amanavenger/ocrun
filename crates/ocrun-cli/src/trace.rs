@@ -33,10 +33,6 @@ pub(crate) struct TraceInfo {
     pub(crate) colo: Option<String>,
 }
 
-pub(crate) fn trace_ip(config: &Config) -> Result<String, String> {
-    trace_report(config).map(|(ip, _)| ip)
-}
-
 pub(crate) fn parse_trace_info(text: &str) -> Result<TraceInfo, String> {
     let ip = text
         .lines()
@@ -86,7 +82,7 @@ pub(crate) fn trace_url_using_proxy(
     budget: Duration,
     attempts: usize,
 ) -> Result<TraceInfo, String> {
-    let deadline = Instant::now() + budget.min(Duration::from_secs(15));
+    let deadline = Instant::now() + remaining_budget(budget.min(Duration::from_secs(15)))?;
     let mut last_error = "Cloudflare trace request failed".to_owned();
     let max_attempts = attempts.max(1);
     for attempt in 0..max_attempts {
@@ -105,7 +101,10 @@ pub(crate) fn trace_url_using_proxy(
         match agent.get(url).call() {
             Ok(mut response) => match response.body_mut().read_to_string() {
                 Ok(body) => match parse_trace_info(&body) {
-                    Ok(trace) => return Ok(trace),
+                    Ok(trace) => {
+                        remaining_budget(budget)?;
+                        return Ok(trace);
+                    }
                     Err(error) => last_error = error,
                 },
                 Err(_) => last_error = "could not read Cloudflare trace response".into(),
@@ -121,6 +120,7 @@ pub(crate) fn trace_url_using_proxy(
             }
         }
     }
+    remaining_budget(budget)?;
     Err(last_error)
 }
 
@@ -186,9 +186,13 @@ pub(crate) fn trace_with_upstream(
     upstream: &ProxySpec,
     budget: Duration,
 ) -> Result<(String, String), String> {
+    let deadline = Instant::now() + remaining_budget(budget)?;
     let gateway = Arc::new(Gateway::start()?);
     gateway.set_upstream(upstream.clone());
-    trace_gateway(Some(&gateway), budget)
+    trace_gateway(
+        Some(&gateway),
+        deadline.saturating_duration_since(Instant::now()),
+    )
 }
 
 pub(crate) fn warp_active(warp: &str) -> bool {
@@ -214,7 +218,7 @@ pub(crate) fn trace_report_info_with_budget(
     config: &Config,
     budget: Duration,
 ) -> Result<TraceInfo, String> {
-    let deadline = Instant::now() + budget;
+    let deadline = Instant::now() + remaining_budget(budget)?;
     if let Some(process) = start_ephemeral_tunnel(config)? {
         let gateway = new_gateway_with_upstream(config, Some(socks_upstream(process.port())))?;
         return trace_gateway_info(
@@ -231,9 +235,6 @@ pub(crate) fn trace_report_info_with_budget(
         gateway.as_ref(),
         deadline.saturating_duration_since(Instant::now()),
     )
-}
-pub(crate) fn trace_report_info(config: &Config) -> Result<TraceInfo, String> {
-    trace_report_info_with_budget(config, Duration::from_secs(15))
 }
 pub(crate) fn trace_report_with_budget(
     config: &Config,
@@ -295,7 +296,8 @@ pub(crate) fn verify_stable_exit_info_with<F>(
 where
     F: FnMut(Duration) -> Result<TraceInfo, String>,
 {
-    let deadline = Instant::now() + budget;
+    let deadline =
+        Instant::now() + remaining_budget(budget).map_err(StableExitError::TraceFailed)?;
     let first_remaining = deadline.saturating_duration_since(Instant::now());
     if first_remaining.is_zero() {
         return Err(StableExitError::TraceFailed(
@@ -313,6 +315,11 @@ where
         ));
     }
     let second = trace(second_remaining).map_err(StableExitError::TraceFailed)?;
+    if Instant::now() >= deadline {
+        return Err(StableExitError::TraceFailed(
+            "Cloudflare trace budget exhausted".into(),
+        ));
+    }
     let second_bucket =
         bucket_key(&second.ip).ok_or_else(|| StableExitError::InvalidIp(second.ip.clone()))?;
 
@@ -339,37 +346,28 @@ where
 pub(crate) fn verify_stable_exit_with_upstream(
     upstream: &ProxySpec,
     budget: Duration,
-) -> Result<StableExit, StableExitError> {
-    let deadline = Instant::now() + budget;
+) -> Result<(StableExit, Arc<Gateway>), StableExitError> {
+    let deadline =
+        Instant::now() + remaining_budget(budget).map_err(StableExitError::TraceFailed)?;
     let gateway = Arc::new(Gateway::start().map_err(StableExitError::TraceFailed)?);
     gateway.set_upstream(upstream.clone());
     let remaining = deadline.saturating_duration_since(Instant::now());
-    verify_stable_exit_info_with(remaining, |step_budget| {
+    let stable = verify_stable_exit_info_with(remaining, |step_budget| {
         trace_gateway_info(Some(&gateway), step_budget)
-    })
+    })?;
+    Ok((stable, gateway))
 }
 
 pub(crate) fn verify_stable_exit(
     config: &Config,
     budget: Duration,
-) -> Result<StableExit, StableExitError> {
-    let deadline = Instant::now() + budget;
-    let _tunnel = start_ephemeral_tunnel(config).map_err(StableExitError::TraceFailed)?;
-    let gateway = if config.routing {
-        let result = match _tunnel.as_ref() {
-            Some(process) => {
-                new_gateway_with_upstream(config, Some(socks_upstream(process.port())))
-            }
-            None => new_gateway(config),
-        };
-        result.map_err(StableExitError::TraceFailed)?
-    } else {
-        None
-    };
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    verify_stable_exit_info_with(remaining, |step_budget| {
-        trace_gateway_info(gateway.as_ref(), step_budget)
-    })
+) -> Result<(StableExit, Arc<Gateway>), StableExitError> {
+    let deadline =
+        Instant::now() + remaining_budget(budget).map_err(StableExitError::TraceFailed)?;
+    let spec = proxy_for(config)
+        .map_err(StableExitError::TraceFailed)?
+        .ok_or_else(|| StableExitError::TraceFailed("no upstream for stability check".into()))?;
+    verify_stable_exit_with_upstream(&spec, deadline.saturating_duration_since(Instant::now()))
 }
 
 pub(crate) fn trace_report(config: &Config) -> Result<(String, String), String> {
@@ -381,7 +379,7 @@ pub(crate) fn wait_warp_verified(
     previous_ip: Option<&str>,
     timeout: Duration,
 ) -> Result<(String, String), String> {
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now() + remaining_budget(timeout)?;
     let upstream = warp_upstream(warp_port(config));
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, warp_port(config)));
     loop {

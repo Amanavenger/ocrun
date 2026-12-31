@@ -362,6 +362,7 @@ pub(crate) fn new_gateway_with_upstream(
     override_upstream: Option<ProxySpec>,
 ) -> Result<Option<Arc<Gateway>>, String> {
     let gateway = Arc::new(Gateway::start()?);
+    gateway.set_opencode_only(config.route_scope == RouteScope::OpencodeOnly);
     gateway.set_direct_bypass(config.direct_bypass.clone());
     if config.routing {
         let upstream = match override_upstream {
@@ -465,28 +466,28 @@ pub(crate) fn run(base: &Path, config: &Config, direct: bool, args: RunArgs) -> 
 
     let binary = resolve_opencode()?;
     let signal_forwarding = SignalForwarding::install()?;
-    let managed_tunnel = if !direct {
-        start_ephemeral_tunnel_at(base, config)?
+    let route = if !direct {
+        startup_route(base, config)?
     } else {
-        None
+        StartupRoute::default()
     };
-    let managed_tunnels = Arc::new(Mutex::new(ManagedTunnelState::new(managed_tunnel)));
     let mut gateway_config = config.clone();
-    match managed_tunnels
-        .lock()
-        .map_err(|_| "managed tunnel lock is poisoned")?
-        .active
-        .as_ref()
-    {
+    match route.tunnel.as_ref() {
         Some(ManagedTunnel::Usque(process)) => gateway_config.usque_port = process.port,
         Some(ManagedTunnel::Ssh(process)) => gateway_config.ssh_port = process.port,
         Some(ManagedTunnel::Wireproxy(process)) => gateway_config.wireproxy_port = process.port,
         None => {}
     }
+    let managed_tunnels = Arc::new(Mutex::new(ManagedTunnelState::new(route.tunnel)));
     let gateway = if direct {
         None
+    } else if route.failover == Some(FailoverTarget::Direct) {
+        new_gateway(&Config {
+            routing: false,
+            ..gateway_config.clone()
+        })?
     } else {
-        new_gateway(&gateway_config)?
+        new_gateway_with_upstream(&gateway_config, route.upstream)?
     };
     let ctl_stop = Arc::new(AtomicBool::new(false));
     let mut initial_auto_limit = load_auto_limit_state(base);
@@ -500,6 +501,7 @@ pub(crate) fn run(base: &Path, config: &Config, direct: bool, args: RunArgs) -> 
             Arc::clone(&ctl_stop),
             gateway.clone(),
             gateway_config.clone(),
+            route.failover,
             Arc::clone(&managed_tunnels),
             Arc::clone(&auto_limit_state),
             claimed_listener

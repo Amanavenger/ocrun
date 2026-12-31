@@ -33,17 +33,16 @@ pub(crate) fn rotate_warp(
 ) -> Result<bool, String> {
     let ledger_path = base.join("egress-ledger.json");
     let mut ledger = Ledger::load(&ledger_path);
-    let initial_usage = run_probe(base, config)?.0;
+    let (initial_usage, current_trace) = run_probe(base, config, None)?;
     if initial_usage == Usage::NonIpRefusal {
         return Err(
             "the provider refused free usage for a non-IP reason; WARP rotation stopped".into(),
         );
     }
-    let current_trace = trace_report(config).ok();
-    let mut previous_ip = current_trace.as_ref().map(|(ip, _)| ip.clone());
+    let mut previous_ip = current_trace.as_ref().map(|info| info.ip.clone());
     let mut visited = HashSet::new();
-    if let Some((ip, _)) = current_trace
-        && let Some(bucket) = bucket_key(&ip)
+    if let Some(trace) = current_trace
+        && let Some(bucket) = bucket_key(&trace.ip)
     {
         visited.insert(bucket.clone());
         match initial_usage {
@@ -61,7 +60,6 @@ pub(crate) fn rotate_warp(
         return Err("could not determine the current IP bucket; forced rotation requires a different IP bucket".into());
     }
     let now = now_ms();
-    let cooldown = 45 * 60_000_i64;
     let until = read_cooldown(base).unwrap_or(0);
     if until > now {
         return Err(format!(
@@ -74,11 +72,17 @@ pub(crate) fn rotate_warp(
         "WARP could not find a verified free-usage exit after three registrations".to_owned();
     for attempt in 0..3 {
         if attempt > 0 {
-            thread::sleep(Duration::from_secs(if attempt == 1 { 4 } else { 8 }));
+            thread::sleep(remaining_budget(Duration::from_secs(if attempt == 1 {
+                4
+            } else {
+                8
+            }))?);
         }
+        remaining_budget(PROBE_TIMEOUT)?;
         let _ = warp_checked(&["--accept-tos", "--no-ansi", "disconnect"]);
-        if let Err(err) = warp_checked(&["--accept-tos", "--no-ansi", "registration", "new"]) {
-            write_cooldown(base, now_ms().saturating_add(cooldown))?;
+        if let Err(err) = warp_command_output(&["--accept-tos", "--no-ansi", "registration", "new"])
+            .and_then(|output| check_registration(base, "WARP", &output))
+        {
             let _ = restore_warp_route(config, Duration::from_secs(20));
             return Err(err);
         }
@@ -95,9 +99,9 @@ pub(crate) fn rotate_warp(
             last_error = err;
             continue;
         }
-        let stable = match verify_stable_exit(config, STABLE_TRACE_BUDGET) {
-            Ok(stable) if warp_active(&stable.warp) => stable,
-            Ok(stable) => {
+        let (stable, gateway) = match verify_stable_exit(config, STABLE_TRACE_BUDGET) {
+            Ok((stable, gateway)) if warp_active(&stable.warp) => (stable, gateway),
+            Ok((stable, _)) => {
                 last_error = format!("Cloudflare trace reported warp={}", stable.warp);
                 continue;
             }
@@ -113,7 +117,7 @@ pub(crate) fn rotate_warp(
         {
             continue;
         }
-        let usage = run_probe(base, config)?.0;
+        let usage = probe_candidate(base, config, &gateway)?;
         if usage == Usage::NonIpRefusal {
             return Err(
                 "the provider refused free usage for a non-IP reason; WARP rotation stopped".into(),
@@ -198,7 +202,7 @@ pub(crate) fn routing(base: &Path, config: &mut Config, mode: RoutingMode) -> Re
                 )?;
             }
             if config.backend == Backend::Warp {
-                let _ = warp_command_status(&["--accept-tos", "--no-ansi", "disconnect"]);
+                let _ = warp_checked(&["--accept-tos", "--no-ansi", "disconnect"]);
                 restore_trusted_warp(config.warp_trusted_flags);
                 config.warp_trusted_flags = 0;
             }
@@ -230,27 +234,30 @@ pub(crate) fn resolve_warp_cli() -> Result<PathBuf, String> {
     }
     Err("Cloudflare WARP CLI was not found".into())
 }
-pub(crate) fn warp_command_output(args: &[&str]) -> Result<std::process::Output, String> {
+fn warp_command_output(args: &[&str]) -> Result<CapturedProcess, String> {
     let cli = resolve_warp_cli()?;
-    Command::new(cli)
-        .args(args)
-        .output()
-        .map_err(|e| format!("could not run WARP CLI: {e}"))
-}
-pub(crate) fn warp_command_status(args: &[&str]) -> Option<std::process::ExitStatus> {
-    let cli = resolve_warp_cli().ok()?;
-    Command::new(cli)
-        .args(args)
-        .output()
-        .ok()
-        .map(|output| output.status)
+    run_timed_output(
+        Command::new(cli)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(if args.last() == Some(&"settings") {
+                Stdio::null()
+            } else {
+                Stdio::piped()
+            }),
+        Duration::from_secs(15),
+    )
+    .map_err(|e| format!("could not run WARP CLI: {e}"))
 }
 pub(crate) fn warp_checked(args: &[&str]) -> Result<(), String> {
     let output = warp_command_output(args)?;
-    if output.status.success() {
+    if output.timed_out {
+        Err("WARP CLI command timed out".into())
+    } else if output.status_ok {
         Ok(())
     } else {
-        Err(format!("WARP CLI command failed with {}", output.status))
+        Err("WARP CLI command failed".into())
     }
 }
 pub(crate) fn ensure_warp_proxy_mode(config: &Config) -> Result<(), String> {
@@ -262,14 +269,14 @@ pub(crate) fn ensure_warp_proxy_mode(config: &Config) -> Result<(), String> {
     match apply() {
         Ok(()) => Ok(()),
         Err(_) => {
-            thread::sleep(Duration::from_millis(1200));
+            thread::sleep(remaining_budget(Duration::from_millis(1200))?);
             apply()
         }
     }
 }
 pub(crate) fn warp_settings() -> Option<Value> {
     let output = warp_command_output(&["--accept-tos", "--no-ansi", "-j", "settings"]).ok()?;
-    serde_json::from_slice(&output.stdout).ok()
+    serde_json::from_str(&output.text).ok()
 }
 
 pub(crate) fn unblock_trusted_warp() -> Result<u8, String> {
@@ -286,7 +293,7 @@ pub(crate) fn unblock_trusted_warp() -> Result<u8, String> {
             continue;
         }
         let args = ["--accept-tos", "--no-ansi", "trusted", name, "disable"];
-        if warp_command_status(&args).is_some_and(|status| status.success()) {
+        if warp_checked(&args).is_ok() {
             changed |= flag;
         }
     }
@@ -295,7 +302,7 @@ pub(crate) fn unblock_trusted_warp() -> Result<u8, String> {
 pub(crate) fn restore_trusted_warp(mask: u8) {
     for (name, flag) in [("ethernet", TRUSTED_ETHERNET), ("wifi", TRUSTED_WIFI)] {
         if mask & flag != 0 {
-            let _ = warp_command_status(&["--accept-tos", "--no-ansi", "trusted", name, "enable"]);
+            let _ = warp_checked(&["--accept-tos", "--no-ansi", "trusted", name, "enable"]);
         }
     }
 }

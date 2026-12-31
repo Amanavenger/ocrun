@@ -48,6 +48,11 @@ pub(crate) struct StatusDetails<'a> {
 }
 
 pub(crate) fn status_outputs(config: &Config, details: &StatusDetails<'_>) -> (Value, String) {
+    let scope = details
+        .live
+        .and_then(|live| live["routeScope"].as_str())
+        .and_then(|value| RouteScope::from_str(value, false).ok())
+        .unwrap_or(config.route_scope);
     let active_failover = details
         .live
         .and_then(|live| live["activeFailover"].as_str())
@@ -58,6 +63,7 @@ pub(crate) fn status_outputs(config: &Config, details: &StatusDetails<'_>) -> (V
         "failoverOrder": config.failover_order,
         "directBypass": config.direct_bypass,
         "routing": config.routing,
+        "routeScope": scope,
         "activeProxy": if config.backend == Backend::Proxy { ProxySpec::parse(&config.proxy_active).ok().map(|spec| spec.redacted()) } else { None },
         "gateway": details.live.cloned().unwrap_or_else(|| {
             if details.gateway_busy {
@@ -154,7 +160,7 @@ pub(crate) fn status_outputs(config: &Config, details: &StatusDetails<'_>) -> (V
         None => format!("backend: {}\n", config.backend),
     };
     let mut text = format!(
-        "{backend_line}routing: {}\n",
+        "{backend_line}routing: {}\nroute scope: {scope}\n",
         if config.routing { "on" } else { "off" }
     );
     if !config.failover_order.is_empty() {

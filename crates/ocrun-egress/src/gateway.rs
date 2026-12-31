@@ -38,11 +38,12 @@ struct RouteState {
     generation: u64,
     upstream: Option<ProxySpec>,
     direct: bool,
+    opencode_only: bool,
     direct_bypass: BypassList,
 }
 
 struct ConnHandle {
-    generation: u64,
+    generation: Option<u64>,
     last_activity: Arc<AtomicU64>,
     client: TcpStream,
     remote: Mutex<Option<TcpStream>>,
@@ -80,10 +81,6 @@ impl State {
 
     fn current_generation(&self) -> u64 {
         self.lock_route().generation
-    }
-
-    fn is_bypassed(&self, host: &str) -> bool {
-        self.lock_route().direct_bypass.matches_host(host)
     }
 
     /// Attaches a shutdown handle for the remote socket of a connection. Returns `false` when the
@@ -127,6 +124,7 @@ impl Gateway {
                 generation: 0,
                 upstream: None,
                 direct: false,
+                opencode_only: true,
                 direct_bypass: BypassList::default(),
             }),
             conns: Mutex::new(HashMap::new()),
@@ -149,16 +147,12 @@ impl Gateway {
                             // Keep each accepted client on blocking I/O, independent of platform defaults.
                             let _ = stream.set_nonblocking(false);
                             let _ = stream.set_nodelay(true);
-                            let (generation, upstream, direct) = {
-                                let route = accept_state.lock_route();
-                                (route.generation, route.upstream.clone(), route.direct)
-                            };
                             let state = Arc::clone(&accept_state);
+                            let stop = Arc::clone(&accept_stop);
                             let _ = thread::Builder::new()
                                 .name("ocrun-egress-gateway-conn".into())
                                 .spawn(move || {
-                                    let _ =
-                                        handle_client(stream, state, generation, upstream, direct);
+                                    let _ = handle_client(stream, state, &stop);
                                 });
                         }
                         Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -259,6 +253,18 @@ impl Gateway {
         self.state.lock_route().direct_bypass = list;
     }
 
+    pub fn set_opencode_only(&self, enabled: bool) {
+        self.state.lock_route().opencode_only = enabled;
+    }
+
+    pub fn routes_via_upstream(&self, host: &str) -> bool {
+        let route = self.state.lock_route();
+        route.upstream.is_some()
+            && !route
+                .direct_bypass
+                .routes_directly(host, route.opencode_only)
+    }
+
     /// Returns the currently active normalized direct-bypass patterns.
     pub fn direct_bypass(&self) -> Vec<String> {
         self.state.lock_route().direct_bypass.patterns().to_vec()
@@ -276,7 +282,11 @@ impl Gateway {
         let conns = self.state.lock_conns();
         conns
             .values()
-            .filter(|handle| handle.generation != current)
+            .filter(|handle| {
+                handle
+                    .generation
+                    .is_some_and(|generation| generation < current)
+            })
             .count()
     }
 
@@ -319,7 +329,9 @@ fn reap_old(state: &State, idle_ms: u64) -> usize {
         let ids: Vec<u64> = conns
             .iter()
             .filter(|(_, handle)| {
-                handle.generation != current
+                handle
+                    .generation
+                    .is_some_and(|generation| generation < current)
                     && now.saturating_sub(handle.last_activity.load(Ordering::Relaxed)) >= idle_ms
             })
             .map(|(id, _)| *id)
@@ -397,13 +409,7 @@ struct Tunnel {
     preloaded: Vec<u8>,
 }
 
-fn handle_client(
-    mut client: TcpStream,
-    state: Arc<State>,
-    generation: u64,
-    upstream: Option<ProxySpec>,
-    direct: bool,
-) -> io::Result<()> {
+fn handle_client(mut client: TcpStream, state: Arc<State>, stop: &AtomicBool) -> io::Result<()> {
     let _ = client.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
     let _ = client.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
     let conn_id = state.next_id.fetch_add(1, Ordering::Relaxed);
@@ -411,15 +417,20 @@ fn handle_client(
     let Ok(client_shutdown) = client.try_clone() else {
         return Ok(());
     };
-    state.lock_conns().insert(
+    let mut conns = state.lock_conns();
+    if stop.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    conns.insert(
         conn_id,
         ConnHandle {
-            generation,
+            generation: None,
             last_activity: Arc::clone(&activity),
             client: client_shutdown,
             remote: Mutex::new(None),
         },
     );
+    drop(conns);
     let _guard = ConnGuard {
         state: &state,
         id: conn_id,
@@ -428,16 +439,6 @@ fn handle_client(
     let Some((head, rest)) = read_head(&mut client)? else {
         return Ok(());
     };
-    if upstream.is_none() && !direct {
-        let _ = write_error(
-            &mut client,
-            503,
-            "Service Unavailable",
-            "no egress route is active",
-        );
-        let _ = client.shutdown(Shutdown::Write);
-        return Ok(());
-    }
     let head_text = String::from_utf8_lossy(&head);
     let mut lines = head_text.split("\r\n");
     let request_line = lines.next().unwrap_or("");
@@ -473,7 +474,7 @@ fn handle_client(
         filtered.push_str("\r\n");
     }
 
-    if method.eq_ignore_ascii_case("CONNECT") {
+    let (host, port, origin) = if method.eq_ignore_ascii_case("CONNECT") {
         let Some((host, port)) = parse_host_port(target, 443) else {
             return write_error(
                 &mut client,
@@ -482,29 +483,68 @@ fn handle_client(
                 "CONNECT target must be host:port",
             );
         };
-        let bypass_direct = direct || state.is_bypassed(&host);
-        let tunnel = match if bypass_direct {
-            connect_tcp(&host, port).map(|tcp| Tunnel {
-                remote: Remote::Plain(tcp),
-                preloaded: Vec::new(),
-            })
-        } else {
-            open_connect_tunnel(upstream.as_ref().expect("upstream route"), &host, port)
-        } {
-            Ok(tunnel) => tunnel,
-            Err(reason) => return write_error(&mut client, 502, "Bad Gateway", &reason),
-        };
-        let Some(clone) = tunnel.remote.shutdown_clone() else {
+        (host, port, None)
+    } else {
+        let Some((host, port, origin)) = parse_absolute_uri(target) else {
             return write_error(
                 &mut client,
-                502,
-                "Bad Gateway",
-                "the upstream connection could not be tracked",
+                400,
+                "Bad Request",
+                "plain HTTP proxy requests must use an absolute http:// URL",
             );
         };
-        if !state.attach_remote(conn_id, clone) {
-            return Ok(());
+        (host, port, Some(origin))
+    };
+    let upstream = {
+        let route = state.lock_route();
+        if route.upstream.is_none() && !route.direct {
+            drop(route);
+            return write_error(
+                &mut client,
+                503,
+                "Service Unavailable",
+                "no egress route is active",
+            );
         }
+        if route.direct
+            || route
+                .direct_bypass
+                .routes_directly(&host, route.opencode_only)
+        {
+            None
+        } else {
+            let mut conns = state.lock_conns();
+            let Some(handle) = conns.get_mut(&conn_id) else {
+                return Ok(());
+            };
+            handle.generation = Some(route.generation);
+            route.upstream.clone()
+        }
+    };
+    let opened = match &upstream {
+        None => connect_tcp(&host, port).map(|tcp| Tunnel {
+            remote: Remote::Plain(tcp),
+            preloaded: Vec::new(),
+        }),
+        Some(spec) if origin.is_none() => open_connect_tunnel(spec, &host, port),
+        Some(spec) => open_http_request(spec, &host, port),
+    };
+    let mut tunnel = match opened {
+        Ok(tunnel) => tunnel,
+        Err(reason) => return write_error(&mut client, 502, "Bad Gateway", &reason),
+    };
+    let Some(clone) = tunnel.remote.shutdown_clone() else {
+        return write_error(
+            &mut client,
+            502,
+            "Bad Gateway",
+            "the upstream connection could not be tracked",
+        );
+    };
+    if !state.attach_remote(conn_id, clone) {
+        return Ok(());
+    }
+    let Some(origin) = origin else {
         let _ = client.set_read_timeout(None);
         let _ = client.set_write_timeout(None);
         client.write_all(
@@ -512,29 +552,8 @@ fn handle_client(
         )?;
         relay(client, tunnel, rest, &activity);
         return Ok(());
-    }
-
-    let Some((host, port, origin)) = parse_absolute_uri(target) else {
-        return write_error(
-            &mut client,
-            400,
-            "Bad Request",
-            "plain HTTP proxy requests must use an absolute http:// URL",
-        );
     };
-    let bypass_direct = direct || state.is_bypassed(&host);
-    let mut tunnel = match if bypass_direct {
-        connect_tcp(&host, port).map(|tcp| Tunnel {
-            remote: Remote::Plain(tcp),
-            preloaded: Vec::new(),
-        })
-    } else {
-        open_http_request(upstream.as_ref().expect("upstream route"), &host, port)
-    } {
-        Ok(tunnel) => tunnel,
-        Err(reason) => return write_error(&mut client, 502, "Bad Gateway", &reason),
-    };
-    let request = if bypass_direct || upstream.as_ref().is_some_and(ProxySpec::is_socks) {
+    let request = if upstream.as_ref().is_none_or(ProxySpec::is_socks) {
         format!("{method} {origin} {version}\r\n{filtered}Connection: close\r\n\r\n")
     } else {
         let absolute = absolute_http_url(&host, port, &origin);
@@ -554,17 +573,6 @@ fn handle_client(
             "Bad Gateway",
             &format!("could not send the request upstream: {err}"),
         );
-    }
-    let Some(clone) = tunnel.remote.shutdown_clone() else {
-        return write_error(
-            &mut client,
-            502,
-            "Bad Gateway",
-            "the upstream connection could not be tracked",
-        );
-    };
-    if !state.attach_remote(conn_id, clone) {
-        return Ok(());
     }
     let _ = client.set_read_timeout(None);
     let _ = client.set_write_timeout(None);
@@ -1759,6 +1767,7 @@ mod tests {
     fn connect_and_plain_http_work_through_authenticated_socks5() {
         let mock = MockSocks::start(SocksAuth::UserPass, Some(("alice", "s3cret")));
         let gateway = Gateway::start().unwrap();
+        gateway.set_opencode_only(false);
         assert!(gateway.is_running());
         let spec =
             ProxySpec::parse(&format!("socks5://alice:s3cret@127.0.0.1:{}", mock.port)).unwrap();
@@ -1814,6 +1823,7 @@ mod tests {
         let basic: &'static str = Box::leak(basic.into_boxed_str());
         let mock = MockHttpProxy::start(Some(basic), b"welcome");
         let gateway = Gateway::start().unwrap();
+        gateway.set_opencode_only(false);
         let spec =
             ProxySpec::parse(&format!("http://alice:s3cret@127.0.0.1:{}", mock.port)).unwrap();
         gateway.set_upstream(spec);
@@ -1890,6 +1900,7 @@ mod tests {
         let second = MockSocks::start(SocksAuth::None, None);
         // Allow scheduler jitter between real socket I/O and the reaper on loaded CI runners.
         let gateway = Gateway::start_with(1_000, 40).unwrap();
+        gateway.set_opencode_only(false);
         gateway
             .set_upstream(ProxySpec::parse(&format!("socks5://127.0.0.1:{}", first.port)).unwrap());
 
@@ -2026,6 +2037,7 @@ mod tests {
     fn drain_old_closes_idle_old_generation_and_clear_upstream_refuses_new() {
         let mock = MockSocks::start(SocksAuth::None, None);
         let gateway = Gateway::start().unwrap();
+        gateway.set_opencode_only(false);
         gateway
             .set_upstream(ProxySpec::parse(&format!("socks5://127.0.0.1:{}", mock.port)).unwrap());
 
@@ -2052,6 +2064,7 @@ mod tests {
     fn upstream_errors_and_bad_credentials_never_leak_secrets() {
         let socks = MockSocks::start(SocksAuth::UserPass, Some(("alice", "right-secret")));
         let gateway = Gateway::start().unwrap();
+        gateway.set_opencode_only(false);
         gateway.set_upstream(
             ProxySpec::parse(&format!(
                 "socks5://alice:wrong-secret@127.0.0.1:{}",
@@ -2110,6 +2123,7 @@ mod tests {
     fn shutdown_closes_listener_and_tunnels() {
         let mock = MockSocks::start(SocksAuth::None, None);
         let gateway = Gateway::start().unwrap();
+        gateway.set_opencode_only(false);
         gateway
             .set_upstream(ProxySpec::parse(&format!("socks5://127.0.0.1:{}", mock.port)).unwrap());
         let mut old = connect_client(&gateway);
@@ -2166,9 +2180,39 @@ mod tests {
     }
 
     #[test]
+    fn direct_streams_survive_scope_changes_swaps_and_draining() {
+        let (port, stop) = start_local_http_echo_server();
+        let gateway = Gateway::start().unwrap();
+        let dead = ProxySpec::parse("http://127.0.0.1:1").unwrap();
+        gateway.set_upstream(dead.clone());
+        for scoped in [true, false] {
+            gateway.set_opencode_only(scoped);
+            if !scoped {
+                gateway.set_direct_bypass(vec!["127.0.0.1".into()]);
+            }
+            let mut client = connect_client(&gateway);
+            assert!(
+                open_tunnel(&mut client, &format!("127.0.0.1:{port}")).starts_with("HTTP/1.1 200")
+            );
+            gateway.set_opencode_only(false);
+            gateway.set_direct_bypass(vec![]);
+            gateway.set_direct();
+            gateway.set_upstream(dead.clone());
+            assert_eq!(gateway.old_connection_count(), 0);
+            assert_eq!(gateway.drain_old(0), 0);
+            client.write_all(b"ping").unwrap();
+            let mut reply = [0; 4];
+            client.read_exact(&mut reply).unwrap();
+            assert_eq!(&reply, b"ping");
+        }
+        stop.store(true, Ordering::Release);
+    }
+
+    #[test]
     fn direct_bypass_routes_connect_and_plain_http_directly_and_updates_live() {
         let (echo_port, echo_stop) = start_local_http_echo_server();
         let gateway = Gateway::start().unwrap();
+        gateway.set_opencode_only(false);
         // Dead upstream proxy on port 1: non-bypassed traffic must fail with 502.
         gateway.set_upstream(ProxySpec::parse("http://user:secret@127.0.0.1:1").unwrap());
         gateway.set_direct_bypass(vec!["127.0.0.1".into()]);

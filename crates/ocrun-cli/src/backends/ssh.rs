@@ -246,8 +246,10 @@ pub(crate) fn socks_upstream(port: u16) -> ProxySpec {
 }
 
 pub(crate) fn start_ssh(target: &SshTarget, port: u16) -> Result<ManagedSsh, String> {
+    remaining_budget(Duration::MAX)?;
     let binary = resolve_ssh()?;
     let args = build_ssh_args(target, port);
+    remaining_budget(Duration::MAX)?;
     let child = Command::new(binary)
         .args(&args)
         .stdin(Stdio::null())
@@ -256,31 +258,13 @@ pub(crate) fn start_ssh(target: &SshTarget, port: u16) -> Result<ManagedSsh, Str
         .spawn()
         .map_err(|e| format!("could not start SSH tunnel to {}: {e}", target.redacted()))?;
     let mut process = ManagedSsh { child, port };
-    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let deadline = Instant::now() + SSH_READY_TIMEOUT;
-    loop {
-        if usque_socks_ready(address) {
-            return Ok(process);
-        }
-        if let Some(status) = process
-            .child
-            .try_wait()
-            .map_err(|e| format!("could not check SSH process: {e}"))?
-        {
-            return Err(format!(
-                "SSH tunnel to {} exited before listening ({status})",
-                target.redacted()
-            ));
-        }
-        if Instant::now() >= deadline {
-            return Err(format!(
-                "SSH tunnel to {} did not listen within {} seconds",
-                target.redacted(),
-                SSH_READY_TIMEOUT.as_secs()
-            ));
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
+    wait_for_tunnel(
+        &mut process.child,
+        port,
+        &format!("SSH tunnel to {}", target.redacted()),
+        SSH_READY_TIMEOUT,
+    )?;
+    Ok(process)
 }
 
 pub(crate) fn swap_live_ssh_route(
@@ -327,19 +311,12 @@ pub(crate) fn rotate_ssh(
     }
     let targets = parse_ssh_targets(&config.ssh_targets)?;
     let active = ssh_active_target(config)?;
-    let current_usage = match live {
-        Some(gateway) => run_probe_via_live_gateway(base, config, gateway)?.0,
-        None => run_probe(base, config)?.0,
-    };
+    let (current_usage, current_trace) = run_probe(base, config, live)?;
     if current_usage == Usage::NonIpRefusal {
         return Err(
             "the provider refused free usage for a non-IP reason; SSH rotation stopped".into(),
         );
     }
-    let current_trace = match live {
-        Some(gateway) => trace_gateway_info(Some(gateway), Duration::from_secs(15)).ok(),
-        None => trace_report_info(config).ok(),
-    };
     let old_bucket = current_trace.as_ref().and_then(|info| bucket_key(&info.ip));
     let ledger_path = base.join("egress-ledger.json");
     let mut ledger = Ledger::load(&ledger_path);
@@ -367,6 +344,7 @@ pub(crate) fn rotate_ssh(
         candidates.len()
     );
     for target in candidates {
+        remaining_budget(PROBE_TIMEOUT)?;
         match try_ssh_candidate(
             base,
             config,
@@ -417,6 +395,7 @@ pub(crate) fn activate_ssh_for_failover(
         ordered.len()
     );
     for target in &ordered {
+        remaining_budget(PROBE_TIMEOUT)?;
         match try_ssh_candidate(
             base,
             config,
@@ -472,28 +451,24 @@ fn try_ssh_candidate(
         }
     };
     let upstream = socks_upstream(candidate.port);
-    let stable = match verify_stable_exit_with_upstream(&upstream, STABLE_TRACE_BUDGET) {
-        Ok(stable) => stable,
-        Err(error) => {
-            cool_candidate_for_stability_error(ledger, &key, now, &error);
-            ledger.save(ledger_path)?;
-            return Err(format!(
-                "SSH target {} failed trace: {error}",
-                target.redacted()
-            ));
-        }
-    };
+    let (stable, probe_gateway) =
+        match verify_stable_exit_with_upstream(&upstream, STABLE_TRACE_BUDGET) {
+            Ok(stable) => stable,
+            Err(error) => {
+                cool_candidate_for_stability_error(ledger, &key, now, &error);
+                ledger.save(ledger_path)?;
+                return Err(format!(
+                    "SSH target {} failed trace: {error}",
+                    target.redacted()
+                ));
+            }
+        };
     if (force_rotation && old_bucket == Some(stable.bucket.as_str()))
         || ledger.bucket_cooling_reason(&stable.bucket, now).is_some()
     {
         return Ok(None);
     }
-    let mut trial = config.clone();
-    trial.backend = Backend::Ssh;
-    trial.routing = true;
-    trial.ssh_active = target.raw.clone();
-    trial.ssh_port = candidate.port;
-    let usage = run_probe_with_upstream(base, &trial, Some(upstream))?.0;
+    let usage = probe_candidate(base, config, &probe_gateway)?;
     match usage {
         Usage::Works => {
             ledger.mark_candidate_ok(&key);

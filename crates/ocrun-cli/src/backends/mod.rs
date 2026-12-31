@@ -2,9 +2,45 @@
 use crate::*;
 use ocrun_egress::gateway::Gateway;
 use ocrun_egress::ledger::{Ledger, bucket_key, now_ms};
+use ocrun_egress::proxy::ProxySpec;
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+// Backend calls run synchronously on the caller's thread. Never share a rotation's
+// deadline with the gateway, watcher, or a later control request.
+thread_local! {
+    static ROTATION_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+pub(crate) struct RotationDeadline(Option<Instant>);
+
+impl RotationDeadline {
+    pub(crate) fn enter(deadline: Instant) -> Self {
+        Self(ROTATION_DEADLINE.replace(Some(deadline)))
+    }
+}
+
+impl Drop for RotationDeadline {
+    fn drop(&mut self) {
+        ROTATION_DEADLINE.set(self.0);
+    }
+}
+
+pub(crate) const ROTATION_TIMEOUT: &str = "rotation transport deadline exceeded";
+
+pub(crate) fn remaining_budget(cap: Duration) -> Result<Duration, String> {
+    match ROTATION_DEADLINE.get() {
+        Some(deadline) => deadline
+            .checked_duration_since(Instant::now())
+            .map(|left| left.min(cap))
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| ROTATION_TIMEOUT.to_owned()),
+        None => Ok(cap),
+    }
+}
 
 pub(crate) mod proxy;
 pub(crate) mod ssh;
@@ -56,7 +92,7 @@ pub(crate) fn start_ephemeral_tunnel_at(
         return Ok(None);
     }
     match config.backend {
-        Backend::Usque => start_usque(&usque_config_path(config), free_loopback_port()?)
+        Backend::Usque => start_usque(base, &usque_config_path(config), free_loopback_port()?)
             .map(|proc| Some(ManagedTunnel::Usque(proc))),
         Backend::Ssh => {
             let target = ssh_active_target(config)?;
@@ -69,6 +105,51 @@ pub(crate) fn start_ephemeral_tunnel_at(
         }
         _ => Ok(None),
     }
+}
+
+#[derive(Default)]
+pub(crate) struct StartupRoute {
+    pub(crate) tunnel: Option<ManagedTunnel>,
+    pub(crate) upstream: Option<ProxySpec>,
+    pub(crate) failover: Option<FailoverTarget>,
+}
+
+pub(crate) fn startup_route(base: &Path, config: &Config) -> Result<StartupRoute, String> {
+    let mut route = StartupRoute::default();
+    let failure = match start_ephemeral_tunnel_at(base, config) {
+        Ok(tunnel) => {
+            route.tunnel = tunnel;
+            return Ok(route);
+        }
+        Err(error) => format!("{} startup failed: {error}", config.backend),
+    };
+    if config.failover_order.is_empty() {
+        return Err(failure);
+    }
+    let exhausted = HashSet::from([FailoverTarget::from_backend(config.backend)]);
+    let selected = walk_failover_chain(base, config, &exhausted, now_ms(), |target| {
+        let Some(backend) = target.as_backend() else {
+            return Ok(());
+        };
+        let mut trial = config.clone();
+        trial.backend = backend;
+        let tunnel = start_ephemeral_tunnel_at(base, &trial)?;
+        let upstream = match &tunnel {
+            Some(process) => socks_upstream(process.port()),
+            None => {
+                let spec = proxy_for(&trial)?.ok_or("no startup upstream")?;
+                trace_with_upstream(&spec, Duration::from_secs(4))?;
+                spec
+            }
+        };
+        route.tunnel = tunnel;
+        route.upstream = Some(upstream);
+        Ok(())
+    })
+    .map_err(|err| format!("{failure}; {err}"))?;
+    eprintln!("ocrun: {failure}; using {selected} for this session");
+    route.failover = Some(selected);
+    Ok(route)
 }
 
 pub(crate) fn is_non_ip_refusal_error(error: &str) -> bool {
@@ -98,6 +179,66 @@ pub(crate) fn failover_target_configured(
 pub(crate) fn failover_target_cooling(base: &Path, target: FailoverTarget, now: i64) -> bool {
     matches!(target, FailoverTarget::Warp | FailoverTarget::Usque)
         && read_cooldown(base).is_some_and(|until| until > now)
+}
+
+pub(crate) fn check_registration(
+    base: &Path,
+    name: &str,
+    output: &CapturedProcess,
+) -> Result<(), String> {
+    if output.timed_out {
+        return Err(format!("{name} registration timed out"));
+    }
+    if output.status_ok {
+        return Ok(());
+    }
+    let message = output.text.to_ascii_lowercase();
+    let throttled = message.lines().any(|line| {
+        let words = line
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let padded = format!(" {words} ");
+        matches!(words.as_str(), "429" | "rate limit" | "ratelimit")
+            || [
+                " http 429 ",
+                " http error 429 ",
+                " http 1 1 429 ",
+                " http 2 429 ",
+                " status 429 ",
+                " status code 429 ",
+                " statuscode 429 ",
+                " too many requests ",
+                " rate limit exceeded ",
+                " ratelimitexceeded ",
+                " rate limited ",
+                " ratelimited ",
+                " rate limit reached ",
+                " rate limit error ",
+            ]
+            .iter()
+            .any(|s| padded.contains(s))
+    });
+    if throttled {
+        write_cooldown(base, now_ms().saturating_add(45 * 60_000))?;
+        return Err(format!(
+            "{name} registration rate limited; cooling down for 45 minutes"
+        ));
+    }
+    let reason = [
+        "connection refused",
+        "connection reset",
+        "network is unreachable",
+        "no such host",
+        "timed out",
+        "permission denied",
+        "no space left on device",
+    ]
+    .into_iter()
+    .find(|reason| message.contains(reason))
+    .unwrap_or("command exited unsuccessfully");
+    Err(format!("{name} registration failed: {reason}"))
 }
 
 pub(crate) fn should_skip_failover_target(
@@ -134,13 +275,18 @@ where
 {
     let mut notes = Vec::new();
     for &target in &config.failover_order {
+        remaining_budget(Duration::MAX)?;
         if let Some(reason) = should_skip_failover_target(base, config, target, exhausted, now) {
             notes.push(format!("{target} skipped ({reason})"));
             continue;
         }
-        match try_target(target) {
+        let result = try_target(target);
+        remaining_budget(Duration::MAX)?;
+        match result {
             Ok(()) => return Ok(target),
-            Err(error) if is_non_ip_refusal_error(&error) => return Err(error),
+            Err(error) if is_non_ip_refusal_error(&error) || error == ROTATION_TIMEOUT => {
+                return Err(error);
+            }
             Err(error) => notes.push(format!("{target} failed ({error})")),
         }
     }
@@ -148,6 +294,16 @@ where
         Err("failover chain has no eligible targets".into())
     } else {
         Err(format!("failover chain exhausted: {}", notes.join("; ")))
+    }
+}
+
+pub(crate) fn failover_probe_works(usage: Usage) -> Result<bool, String> {
+    match usage {
+        Usage::NonIpRefusal => {
+            Err("the provider refused free usage for a non-IP reason; failover stopped".into())
+        }
+        Usage::Works => Ok(true),
+        _ => Ok(false),
     }
 }
 
@@ -163,11 +319,6 @@ fn try_failover_target(
             let mut trial = config.clone();
             trial.routing = false;
             let usage = run_probe_with_proxy(base, &trial, None)?.0;
-            if let Ok(info) = trace_url_using_proxy(TRACE_URL, None, STABLE_TRACE_BUDGET, 2)
-                && let Some(bucket) = bucket_key(&info.ip)
-            {
-                record_bucket_usage(base, &bucket, usage)?;
-            }
             match usage {
                 Usage::Works => {
                     if let Some(gateway) = live {
@@ -203,62 +354,27 @@ fn try_failover_target(
             trial.routing = true;
             activate_wireproxy_for_failover(base, &mut trial, live, managed_tunnels)
         }
-        FailoverTarget::Proxy => {
+        FailoverTarget::Proxy | FailoverTarget::Tor | FailoverTarget::Warp => {
             let mut trial = config.clone();
-            trial.backend = Backend::Proxy;
+            trial.backend = target.as_backend().expect("proxy backend");
             trial.routing = true;
-            let existing_ok = if !trial.proxy_active.is_empty() {
-                verify_stable_exit(&trial, STABLE_TRACE_BUDGET).is_ok()
-                    && run_probe(base, &trial).is_ok_and(|(usage, _)| usage == Usage::Works)
-            } else {
-                false
+            let existing_ok = match verify_stable_exit(&trial, STABLE_TRACE_BUDGET) {
+                Ok((_, gateway)) => failover_probe_works(probe_candidate(base, &trial, &gateway)?)?,
+                Err(_) => false,
             };
             if !existing_ok {
-                rotate_proxy_pool(base, &mut trial, false)?;
+                remaining_budget(PROBE_TIMEOUT)?;
+                match target {
+                    FailoverTarget::Proxy => rotate_proxy_pool(base, &mut trial, false)?,
+                    FailoverTarget::Tor => rotate_tor(base, &trial, false)?,
+                    FailoverTarget::Warp => rotate_warp(base, &mut trial, false)?,
+                    _ => unreachable!(),
+                };
             }
             if let Some(gateway) = live
                 && let Some(spec) = proxy_for(&trial)?
             {
-                gateway.set_upstream(spec);
-                gateway.drain_old(1_000);
-            }
-            if let Some(managed) = managed_tunnels {
-                retire_active_tunnel(managed);
-            }
-            Ok(())
-        }
-        FailoverTarget::Tor => {
-            let mut trial = config.clone();
-            trial.backend = Backend::Tor;
-            trial.routing = true;
-            let existing_ok = verify_stable_exit(&trial, STABLE_TRACE_BUDGET).is_ok()
-                && run_probe(base, &trial).is_ok_and(|(usage, _)| usage == Usage::Works);
-            if !existing_ok {
-                rotate_tor(base, &trial, false)?;
-            }
-            if let Some(gateway) = live
-                && let Some(spec) = proxy_for(&trial)?
-            {
-                gateway.set_upstream(spec);
-                gateway.drain_old(1_000);
-            }
-            if let Some(managed) = managed_tunnels {
-                retire_active_tunnel(managed);
-            }
-            Ok(())
-        }
-        FailoverTarget::Warp => {
-            let mut trial = config.clone();
-            trial.backend = Backend::Warp;
-            trial.routing = true;
-            let existing_ok = verify_stable_exit(&trial, STABLE_TRACE_BUDGET).is_ok()
-                && run_probe(base, &trial).is_ok_and(|(usage, _)| usage == Usage::Works);
-            if !existing_ok {
-                rotate_warp(base, &mut trial, false)?;
-            }
-            if let Some(gateway) = live
-                && let Some(spec) = proxy_for(&trial)?
-            {
+                remaining_budget(Duration::MAX)?;
                 gateway.set_upstream(spec);
                 gateway.drain_old(1_000);
             }
@@ -303,6 +419,10 @@ pub(crate) fn rotate_impl_with_failover(
     managed_tunnels: Option<&Arc<Mutex<ManagedTunnelState>>>,
     current_failover: Option<FailoverTarget>,
 ) -> Result<RotationOutcome, String> {
+    let _deadline = RotationDeadline::enter(Instant::now() + USQUE_ROTATION_BUDGET);
+    if !probe_policy_allows_accounting(config) {
+        return Err("rotation skipped: the probe or trace may be routed directly".into());
+    }
     if let Some(backend) = force {
         config.backend = backend;
     }
@@ -332,17 +452,30 @@ pub(crate) fn rotate_impl_with_failover(
         Backend::Wireproxy => rotate_wireproxy(base, config, force_rotation, live, managed_tunnels),
         Backend::Wireguard => Err(wireguard::rotation_error()),
     };
+    remaining_budget(Duration::MAX)?;
     let (changed, active_failover) = match primary_result {
         Ok(changed) => {
             config.routing = true;
-            save_config(base, config)?;
+            if live.is_some() {
+                // A policy update may be saved while its ctl.sock request waits for us.
+                let saved = load_config(base)?;
+                let mut settings = config.clone();
+                settings.route_scope = saved.route_scope;
+                settings.direct_bypass = saved.direct_bypass;
+                save_config(base, &settings)?;
+            } else {
+                save_config(base, config)?;
+            }
             if changed {
                 swap_live_route(base, config, live)?;
             }
-            (changed, None)
+            (changed, if changed { None } else { current_failover })
         }
         Err(primary_err) => {
-            if is_non_ip_refusal_error(&primary_err) || config.failover_order.is_empty() {
+            if is_non_ip_refusal_error(&primary_err)
+                || primary_err == ROTATION_TIMEOUT
+                || config.failover_order.is_empty()
+            {
                 return Err(primary_err);
             }
             let mut exhausted = HashSet::new();
@@ -353,11 +486,18 @@ pub(crate) fn rotate_impl_with_failover(
             let target = walk_failover_chain(base, config, &exhausted, now_ms(), |candidate| {
                 try_failover_target(base, config, candidate, live, managed_tunnels)
             })
-            .map_err(|failover_err| format!("{primary_err}; {failover_err}"))?;
+            .map_err(|failover_err| {
+                if failover_err == ROTATION_TIMEOUT {
+                    failover_err
+                } else {
+                    format!("{primary_err}; {failover_err}")
+                }
+            })?;
             // Intentionally do not overwrite config.backend or config.routing on disk.
             (true, Some(target))
         }
     };
+    remaining_budget(Duration::MAX)?;
     let (identity_purged, warning) = match purge_free_identity(base, false) {
         Ok(purged) => (purged, None),
         Err(error) => (false, Some(format!("identity cleanup failed: {error}"))),

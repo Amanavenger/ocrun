@@ -54,11 +54,29 @@ impl BypassList {
         let Some(host) = normalize_target_host(raw_host) else {
             return false;
         };
+        self.matches_normalized(&host)
+    }
+
+    pub fn routes_directly(&self, raw_host: &str, opencode_only: bool) -> bool {
+        let Some(host) = normalize_target_host(raw_host) else {
+            return opencode_only;
+        };
+        self.matches_normalized(&host)
+            || (opencode_only
+                && host != "opencode.ai"
+                && !host.ends_with(".opencode.ai")
+                && !matches!(
+                    host.as_str(),
+                    "www.cloudflare.com" | "1.1.1.1" | "2606:4700:4700::1111"
+                ))
+    }
+
+    fn matches_normalized(&self, host: &str) -> bool {
         self.patterns.iter().any(|pattern| {
             if let Some(suffix) = pattern.strip_prefix('.') {
                 host == suffix || host.ends_with(pattern)
             } else {
-                host == *pattern
+                host == pattern
             }
         })
     }
@@ -80,7 +98,11 @@ pub fn normalize_target_host(raw: &str) -> Option<String> {
     if stripped.is_empty() || stripped.contains('.') && stripped.ends_with('.') {
         return None;
     }
-    Some(stripped.to_owned())
+    Some(
+        stripped
+            .parse::<Ipv6Addr>()
+            .map_or_else(|_| stripped.to_owned(), |ip| ip.to_string()),
+    )
 }
 
 /// Normalizes and strictly validates a user-supplied direct-bypass pattern.
@@ -151,16 +173,16 @@ pub fn normalize_bypass_pattern(raw: &str) -> Result<String, String> {
         .strip_prefix('[')
         .and_then(|rest| rest.strip_suffix(']'))
     {
-        inner
+        return inner
             .parse::<Ipv6Addr>()
-            .map_err(|_| format!("invalid IPv6 bypass literal '{raw}'"))?;
-        return Ok(inner.to_owned());
+            .map(|ip| ip.to_string())
+            .map_err(|_| format!("invalid IPv6 bypass literal '{raw}'"));
     }
     if no_fqdn_dot.contains(':') {
-        no_fqdn_dot
+        return no_fqdn_dot
             .parse::<Ipv6Addr>()
-            .map_err(|_| format!("bypass pattern cannot include a port ('{raw}')"))?;
-        return Ok(no_fqdn_dot.to_owned());
+            .map(|ip| ip.to_string())
+            .map_err(|_| format!("bypass pattern cannot include a port ('{raw}')"));
     }
     if no_fqdn_dot.starts_with('-') {
         return Err("bypass pattern cannot start with '-'".into());
@@ -221,6 +243,40 @@ fn validate_dns_host(host: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opencode_scope_routes_only_provider_and_trace_hosts_unless_bypassed() {
+        let list = BypassList::default();
+        for host in [
+            "opencode.ai",
+            "API.Opencode.AI.",
+            "a.b.opencode.ai",
+            "www.cloudflare.com",
+            "1.1.1.1",
+            "[2606:4700:4700::1111]",
+            "2606:4700:4700:0:0:0:0:1111",
+        ] {
+            assert!(!list.routes_directly(host, true), "{host}");
+        }
+        for host in [
+            "notopencode.ai",
+            "opencode.ai.test",
+            "api.openai.com",
+            "chatgpt.com",
+            "bypassed.sh",
+            "mcp.example",
+            "registry.npmjs.org",
+            "api.cloudflare.com",
+        ] {
+            assert!(list.routes_directly(host, true), "{host}");
+            assert!(!list.routes_directly(host, false), "{host}");
+        }
+        let list = BypassList::from_patterns([".opencode.ai", "1.1.1.1"]).unwrap();
+        for scoped in [true, false] {
+            assert!(list.routes_directly("api.opencode.ai", scoped));
+            assert!(list.routes_directly("1.1.1.1", scoped));
+        }
+    }
 
     #[test]
     fn normalize_bypass_pattern_accepts_valid_and_rejects_invalid() {

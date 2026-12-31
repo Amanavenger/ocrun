@@ -453,16 +453,18 @@ pub(crate) fn start_wireproxy(
     profile: &WireproxyProfile,
     port: u16,
 ) -> Result<ManagedWireproxy, String> {
+    remaining_budget(Duration::MAX)?;
     let binary = resolve_wireproxy()?;
     let (runtime_dir, wrapper_path) = write_wireproxy_wrapper(&profile.path, port)?;
-    let args = match build_wireproxy_args(&wrapper_path) {
-        Ok(args) => args,
-        Err(err) => {
-            let _ = fs::remove_file(&wrapper_path);
-            let _ = fs::remove_dir_all(&runtime_dir);
-            return Err(err);
-        }
-    };
+    let args =
+        match remaining_budget(Duration::MAX).and_then(|_| build_wireproxy_args(&wrapper_path)) {
+            Ok(args) => args,
+            Err(err) => {
+                let _ = fs::remove_file(&wrapper_path);
+                let _ = fs::remove_dir_all(&runtime_dir);
+                return Err(err);
+            }
+        };
     let child = match Command::new(binary)
         .args(&args)
         .stdin(Stdio::null())
@@ -486,31 +488,13 @@ pub(crate) fn start_wireproxy(
         runtime_dir,
         wrapper_path,
     };
-    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let deadline = Instant::now() + WIREPROXY_READY_TIMEOUT;
-    loop {
-        if usque_socks_ready(address) {
-            return Ok(process);
-        }
-        if let Some(status) = process
-            .child
-            .try_wait()
-            .map_err(|e| format!("could not check wireproxy process: {e}"))?
-        {
-            return Err(format!(
-                "wireproxy for {} exited before listening ({status})",
-                profile.redacted()
-            ));
-        }
-        if Instant::now() >= deadline {
-            return Err(format!(
-                "wireproxy for {} did not listen within {} seconds",
-                profile.redacted(),
-                WIREPROXY_READY_TIMEOUT.as_secs()
-            ));
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
+    wait_for_tunnel(
+        &mut process.child,
+        port,
+        &format!("wireproxy for {}", profile.redacted()),
+        WIREPROXY_READY_TIMEOUT,
+    )?;
+    Ok(process)
 }
 
 pub(crate) fn wireproxy_single_profile_rotation_error(profile: &WireproxyProfile) -> String {
@@ -555,27 +539,13 @@ pub(crate) fn rotate_wireproxy(
         );
     }
     let active = wireproxy_active_profile(base, config)?;
-    let current_usage = match live {
-        Some(gateway) => run_probe_via_live_gateway(base, config, gateway)?.0,
-        None => run_probe(base, config)?.0,
-    };
+    let (current_usage, current_trace) = run_probe(base, config, live)?;
     if current_usage == Usage::NonIpRefusal {
         return Err(
             "the provider refused free usage for a non-IP reason; wireproxy rotation stopped"
                 .into(),
         );
     }
-    let current_trace = match live {
-        Some(gateway) => trace_gateway_info(Some(gateway), Duration::from_secs(15)).ok(),
-        None => start_wireproxy(&active, free_loopback_port()?)
-            .ok()
-            .and_then(|proc| {
-                let gw = new_gateway_with_upstream(config, Some(socks_upstream(proc.port)))
-                    .ok()
-                    .flatten();
-                trace_gateway_info(gw.as_ref(), Duration::from_secs(15)).ok()
-            }),
-    };
     let old_bucket = current_trace.as_ref().and_then(|info| bucket_key(&info.ip));
     let ledger_path = base.join("egress-ledger.json");
     let mut ledger = Ledger::load(&ledger_path);
@@ -603,6 +573,7 @@ pub(crate) fn rotate_wireproxy(
         candidates.len()
     );
     for profile in candidates {
+        remaining_budget(PROBE_TIMEOUT)?;
         match try_wireproxy_candidate(
             base,
             config,
@@ -659,6 +630,7 @@ pub(crate) fn activate_wireproxy_for_failover(
         ordered.len()
     );
     for profile in &ordered {
+        remaining_budget(PROBE_TIMEOUT)?;
         match try_wireproxy_candidate(
             base,
             config,
@@ -719,28 +691,24 @@ fn try_wireproxy_candidate(
         }
     };
     let upstream = socks_upstream(candidate.port);
-    let stable = match verify_stable_exit_with_upstream(&upstream, STABLE_TRACE_BUDGET) {
-        Ok(stable) => stable,
-        Err(error) => {
-            cool_candidate_for_stability_error(ledger, &key, now, &error);
-            ledger.save(ledger_path)?;
-            return Err(format!(
-                "wireproxy profile {} failed trace: {error}",
-                profile.redacted()
-            ));
-        }
-    };
+    let (stable, probe_gateway) =
+        match verify_stable_exit_with_upstream(&upstream, STABLE_TRACE_BUDGET) {
+            Ok(stable) => stable,
+            Err(error) => {
+                cool_candidate_for_stability_error(ledger, &key, now, &error);
+                ledger.save(ledger_path)?;
+                return Err(format!(
+                    "wireproxy profile {} failed trace: {error}",
+                    profile.redacted()
+                ));
+            }
+        };
     if (force_rotation && old_bucket == Some(stable.bucket.as_str()))
         || ledger.bucket_cooling_reason(&stable.bucket, now).is_some()
     {
         return Ok(None);
     }
-    let mut trial = config.clone();
-    trial.backend = Backend::Wireproxy;
-    trial.routing = true;
-    trial.wireproxy_active = profile.name.clone();
-    trial.wireproxy_port = candidate.port;
-    let usage = run_probe_with_upstream(base, &trial, Some(upstream))?.0;
+    let usage = probe_candidate(base, config, &probe_gateway)?;
     match usage {
         Usage::Works => {
             ledger.mark_candidate_ok(&key);
