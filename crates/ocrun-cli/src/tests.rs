@@ -3642,8 +3642,9 @@ fn profiles_state_validation_permissions_sync_matching_and_status() {
     // Name & prefix validation and path-traversal rejection.
     assert!(validate_profile_name("coding_v2.1-beta").is_ok());
     assert!(validate_profile_name("_internal").is_ok());
-    assert!(PROFILE_PLUGIN_SOURCE.contains("/^[A-Za-z0-9_][A-Za-z0-9._-]{0,47}$/"));
-    assert!(PROFILE_PLUGIN_SOURCE.contains("crypto.randomBytes(6).toString(\"hex\")"));
+    let shared = include_str!("../plugins/ocrun-profiles/state.ts");
+    assert!(shared.contains("/^[A-Za-z0-9_][A-Za-z0-9._-]{0,47}$/"));
+    assert!(shared.contains("crypto.randomBytes(6).toString(\"hex\")"));
     assert!(PROFILE_PLUGIN_SOURCE.contains("text.trim().length === 0"));
     let too_long = "a".repeat(49);
     for bad in [

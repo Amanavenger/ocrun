@@ -507,6 +507,12 @@ fn execute(cli: Cli) -> Result<(), String> {
                 println!("profiles: off");
                 Ok(())
             }
+            ProfileCommand::Add { path, model_prefix } => {
+                let (prefix, name, bytes) =
+                    add_profile_mapping(&base, &path, model_prefix.as_deref())?;
+                println!("profile mapped: {prefix} -> {name} ({bytes} bytes)");
+                Ok(())
+            }
             ProfileCommand::Set { model_prefix, path } => {
                 let (prefix, name, bytes) = set_profile_mapping(&base, &model_prefix, &path)?;
                 println!("profile mapped: {prefix} -> {name} ({bytes} bytes)");

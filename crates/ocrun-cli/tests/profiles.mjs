@@ -14,8 +14,11 @@ const load = (text) => import(moduleUrl(text.replace("./state.ts", shared)));
 const server = await load(source("index.ts")
   .replace('import { Plugin } from "@opencode/plugin";', "const Plugin = { define: x => x };") +
   "\nexport { parseManifestMappings, parseTreeMappings, readState, fetchRemoteFile, remoteLocalName, refreshRemoteIndex };");
-const tui = await load(source("tui.tsx").split("export default")[0]
-  .replace(/^import .* from "(?:@opencode\/plugin\/tui|solid-js)";$/gm, "") +
+const tui = await load(source("tui.tsx")
+  .replace('import { Plugin } from "@opencode/plugin/tui";', "const Plugin = { define: x => x };")
+  .replace(/^import .* from "solid-js";$/m,
+    "const createSignal = v => [() => v, () => {}], onCleanup = fn => fn();")
+  .replace(/const Badge = \(\) => \([\s\S]*?\n    \);/, "const Badge = () => null;") +
   "\nexport { toggleStateAtomic, consumeNotices };");
 
 function fixture(t) {
@@ -36,9 +39,10 @@ function fixture(t) {
   return { dir, file, save, read };
 }
 
-async function plugin() {
+async function plugin(directory) {
   let command, context, reply;
   await server.default.setup({
+    location: { directory },
     session: { hook(_, callback) { context = callback; }, synthetic({ text }) { reply = text; } },
     command: { transform(cb) { cb({ add(spec) { command = spec.execute; } }); } },
   });
@@ -51,6 +55,134 @@ async function plugin() {
     return system.map(item => item.text);
   } };
 }
+
+test("add and remove support quoted relative and ~/ paths, shared names and case-only replacement", async (t) => {
+  const { dir, read, file } = fixture(t);
+  const home = process.env.HOME;
+  process.env.HOME = dir;
+  t.after(() => { if (home === undefined) delete process.env.HOME; else process.env.HOME = home; });
+  const project = path.join(dir, "my project");
+  fs.mkdirSync(project);
+  const guide = path.join(project, "Guide.MD");
+  const dest = path.join(dir, "Guide.md");
+  fs.writeFileSync(guide, "first");
+  const { run } = await plugin(project);
+  assert.match(await run(`add '~/my project/Guide.MD'`), /guide -> Guide/);
+  assert.match(await run(`set P/X "Guide.MD"`), /p\/x -> Guide/);
+  assert.equal(read().enabled, false);
+  for (const target of [dest, file]) assert.equal(fs.statSync(target).mode & 0o777, 0o600);
+  const before = fs.readFileSync(file, "utf8");
+  fs.writeFileSync(guide, "changed");
+  for (const prefix of ["guide", "other"]) {
+    assert.match(await run(`add ${prefix} Guide.MD`), /rename the source file/);
+  }
+  assert.equal(fs.readFileSync(file, "utf8"), before);
+  assert.equal(fs.readFileSync(dest, "utf8"), "first");
+  const insensitive = fs.existsSync(path.join(dir, "guide.md"));
+  fs.writeFileSync(path.join(project, "guide.md"), "changed");
+  if (insensitive) assert.match(await run("add other guide.md"), /different contents/);
+  assert.match(await run("remove P/X"), /unmapped: p\/x/);
+  assert.ok(fs.existsSync(dest));
+  assert.match(await run("add guide.md"), /guide -> guide/);
+  assert.equal(fs.existsSync(dest), insensitive);
+  assert.equal(fs.readFileSync(path.join(dir, "guide.md"), "utf8"), "changed");
+  assert.match(await run("unset GUIDE"), /unmapped: guide/);
+  assert.ok(!fs.existsSync(path.join(dir, "guide.md")));
+  assert.equal(Object.keys(read().mappings).length, 0);
+});
+
+test("local imports reject invalid names, prefixes, extensions, UTF-8 and oversized or empty files", async (t) => {
+  const { dir, file } = fixture(t);
+  const project = path.join(dir, "project");
+  fs.mkdirSync(project);
+  const { run } = await plugin(project);
+  const source = path.join(project, "model.md");
+  for (const bytes of [" \n", Buffer.from([255]), Buffer.alloc(65537, 65)]) {
+    fs.writeFileSync(source, bytes);
+    assert.match(await run("add model.md"), /Error/);
+  }
+  for (const input of ["bad..name.md", "-prefix model.md", "guide.txt"]) {
+    assert.match(await run(`add ${input}`), /invalid|extension/);
+  }
+  assert.ok(!fs.existsSync(file));
+  fs.writeFileSync(source, "é".repeat(32768));
+  assert.match(await run("add model.md"), /model -> model/);
+  assert.equal(fs.statSync(path.join(dir, "model.md")).size, 65536);
+});
+
+test("Manage ocrun profiles uses native dialogs for local and indexed remote actions offline", async (t) => {
+  const { dir, save, read, file } = fixture(t);
+  const project = path.join(dir, "project");
+  fs.mkdirSync(project);
+  fs.writeFileSync(path.join(project, "Guide.md"), "guide");
+  save({ enabled: true, remote: { repo: "a/b", mappings: { auto: "auto.md" },
+    pins: { other: "nested/pinned.md" }, files: { "cached.md": { localName: "cache" } } } });
+  let commands, requests = 0;
+  globalThis.fetch = async () => { requests++; throw new Error("unexpected request"); };
+  const toasts = [], menus = [], answers = [];
+  const ui = {
+    slot({ append, render }) { if (append === "app") render(); },
+    model: { current: () => ({ providerID: "P", modelID: "X" }) },
+    toast: { show: (msg) => toasts.push(msg) },
+    dialog: {
+      async select({ options }) {
+        menus.push(options);
+        const title = answers.shift();
+        if (title == null) return;
+        const option = options.find(o => o.title === title);
+        assert.ok(option, `missing ${title}`);
+        return option.value;
+      },
+      async prompt() { return answers.shift(); },
+    },
+  };
+  tui.default.setup({ ui, location: { directory: project },
+    keymap: { layer(fn) { commands = fn().commands; } } });
+  assert.ok(commands.some(c => c.palette && c.title === "Toggle ocrun profiles"));
+  const manage = commands.find(c => c.palette && c.title === "Manage ocrun profiles");
+  async function run(...steps) {
+    answers.push(...steps);
+    await manage.run();
+    const toast = toasts.pop();
+    assert.equal(toast?.variant, "success", toast?.message);
+    assert.equal(answers.length, 0);
+  }
+  const current = "Current model: p/x";
+  await run(current, "Add local .md file...", '"Guide.md"');
+  assert.equal(read().mappings["p/x"], "Guide");
+  assert.deepEqual(menus[1].filter(o => o.category === "Remote").map(o => o.title),
+    ["auto.md", "cached.md", "nested/pinned.md"]);
+  await run("Custom model prefix...", "Test", "Guide.md");
+  assert.ok(menus.at(-1).some(o => o.category === "Local" && o.title === "Guide.md"));
+  assert.equal(read().mappings.test, "Guide");
+  await run(current, "Remove local mapping");
+  assert.ok(fs.existsSync(path.join(dir, "Guide.md")));
+  await run(current, "cached.md");
+  assert.equal(read().remote.pins["p/x"], "cached.md");
+  await run(current, "Unpin remote mapping");
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")).remote.pins, { other: "nested/pinned.md" });
+  await run("test", "Remove local mapping");
+  assert.ok(!fs.existsSync(path.join(dir, "Guide.md")));
+  const before = fs.readFileSync(file, "utf8");
+  answers.push("Custom model prefix...");
+  await manage.run();
+  assert.equal(toasts.length, 0);
+  assert.equal(fs.readFileSync(file, "utf8"), before);
+  const corrupt = '{"mappings":{"x":"../unsafe"}}';
+  answers.push(current, "Add local .md file...");
+  ui.dialog.prompt = async () => {
+    fs.writeFileSync(file, corrupt);
+    return "Guide.md";
+  };
+  await manage.run();
+  assert.equal(toasts.pop().variant, "error");
+  assert.equal(fs.readFileSync(file, "utf8"), corrupt);
+  assert.ok(!fs.existsSync(path.join(dir, "Guide.md")));
+  ui.dialog = undefined;
+  await manage.run();
+  assert.match(toasts.pop().message, /dialog.select or dialog.prompt/);
+  assert.equal(requests, 0);
+});
 
 test("repo set accepts flags in either order and positional arguments, rejecting malformed options before sync", async (t) => {
   const { read, file } = fixture(t);

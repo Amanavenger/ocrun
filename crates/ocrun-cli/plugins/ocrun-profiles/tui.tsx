@@ -1,11 +1,13 @@
 /** @jsxImportSource @opentui/solid */
 import { Plugin } from "@opencode/plugin/tui";
 import { createSignal, onCleanup } from "solid-js";
-import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { readNotices, readRawState, withStateLock } from "./state.ts";
+import {
+  editProfiles, importLocalProfile, isValidProfileName, normalizePrefix, readNotices,
+  readRawState, removeLocalProfile, withStateLock, writeFileAtomic,
+} from "./state.ts";
 
 function resolveProfilesDir(): string {
   const fromEnv = process.env.OCRUN_PROFILES_DIR;
@@ -41,26 +43,6 @@ function consumeNotices(profilesDir: string, since: number): string | null {
   return null;
 }
 
-function writeFileAtomic(targetDir: string, targetName: string, body: string): void {
-  fs.mkdirSync(targetDir, { recursive: true, mode: 0o700 });
-  const target = path.join(targetDir, targetName);
-  const tmp = path.join(
-    targetDir,
-    `.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(6).toString("hex")}`,
-  );
-  fs.writeFileSync(tmp, body, { encoding: "utf8", mode: 0o600, flag: "wx" });
-  try {
-    fs.chmodSync(tmp, 0o600);
-    fs.renameSync(tmp, target);
-    fs.chmodSync(target, 0o600);
-  } catch (err) {
-    try {
-      fs.unlinkSync(tmp);
-    } catch {}
-    throw err;
-  }
-}
-
 function toggleStateAtomic(profilesDir: string): boolean {
   return withStateLock(profilesDir, () => {
     const current = readRawState(profilesDir) ?? { enabled: false, mappings: {} };
@@ -70,10 +52,100 @@ function toggleStateAtomic(profilesDir: string): boolean {
   });
 }
 
+function remotePaths(remote: Record<string, any> | undefined): Set<string> {
+  return new Set([
+    ...Object.values<string>(remote?.mappings ?? {}),
+    ...Object.values<string>(remote?.pins ?? {}),
+    ...Object.keys(remote?.files ?? {}),
+  ]);
+}
+
 export default Plugin.define({
   id: "ocrun.profiles.tui",
   setup(ctx) {
     const profilesDir = resolveProfilesDir();
+    const manage = async () => {
+      const dialog = ctx.ui.dialog;
+      if (typeof dialog?.select !== "function" || typeof dialog?.prompt !== "function") {
+        ctx.ui.toast.show({
+          title: "ocrun profiles", variant: "error",
+          message: "This host lacks dialog.select or dialog.prompt. Use /ocprofile or update OpenCode.",
+        });
+        return;
+      }
+      try {
+        const state = readRawState(profilesDir) ?? {};
+        const remote = state.remote;
+        const model = ctx.ui.model?.current?.();
+        const current = model && normalizePrefix(`${model.providerID}/${model.modelID}`);
+        const prefixes = new Set([
+          ...Object.keys(state.mappings ?? {}),
+          ...Object.keys(remote?.pins ?? {}),
+          ...Object.keys(remote?.mappings ?? {}),
+        ]);
+        if (current) prefixes.delete(current);
+        const target = await dialog.select({
+          title: "Model prefix",
+          options: [
+            ...(current ? [{ title: `Current model: ${current}`, value: current }] : []),
+            ...[...prefixes].sort().map((value) => ({ title: value, value })),
+            { title: "Custom model prefix...", value: "" },
+          ],
+        });
+        if (target == null) return;
+        const raw = target || await dialog.prompt({ title: "Custom model prefix" });
+        if (raw == null) return;
+        const prefix = normalizePrefix(raw);
+        const options = [{ title: "Add local .md file...", value: "add", category: "Actions" }];
+        if (Object.hasOwn(state.mappings ?? {}, prefix)) {
+          options.push({ title: "Remove local mapping", value: "remove", category: "Actions" });
+        }
+        if (Object.hasOwn(remote?.pins ?? {}, prefix)) {
+          options.push({ title: "Unpin remote mapping", value: "unpin", category: "Actions" });
+        }
+        const files = fs.existsSync(profilesDir) ? fs.readdirSync(profilesDir, { withFileTypes: true }) : [];
+        for (const file of files) {
+          if (file.isFile() && /\.md$/i.test(file.name) && isValidProfileName(file.name.slice(0, -3))) {
+            options.push({ title: file.name, value: `local:${file.name}`, category: "Local" });
+          }
+        }
+        for (const rel of [...remotePaths(remote)].sort()) {
+          options.push({ title: rel, value: `remote:${rel}`, category: "Remote" });
+        }
+        const choice = await dialog.select({ title: `Profile for ${prefix}`, options });
+        if (choice == null) return;
+        let message: string;
+        if (choice === "add") {
+          const file = await dialog.prompt({ title: "Local .md file path", placeholder: "~/profiles/model.md" });
+          if (file == null) return;
+          message = importLocalProfile(profilesDir, ctx.location?.directory ?? process.cwd(), file, prefix);
+        } else if (choice === "remove") {
+          message = removeLocalProfile(profilesDir, prefix);
+        } else if (choice.startsWith("local:")) {
+          message = importLocalProfile(profilesDir, profilesDir, choice.slice(6), prefix);
+        } else {
+          message = editProfiles(profilesDir, (latest) => {
+            const r = latest.remote;
+            if (!r || r.repo !== remote.repo || r.ref !== remote.ref || r.manifestPath !== remote.manifestPath) {
+              throw new Error("Profile repository changed. Reopen the manager.");
+            }
+            if (choice === "unpin") {
+              if (r.pins?.[prefix] !== remote.pins[prefix]) throw new Error("Remote pin changed. Reopen the manager.");
+              delete r.pins[prefix];
+              return `Unpinned ${prefix}`;
+            }
+            const rel = choice.slice(7);
+            if (!remotePaths(r).has(rel)) throw new Error("Remote index changed. Reopen the manager.");
+            r.pins = { ...r.pins, [prefix]: rel };
+            const note = Object.hasOwn(latest.mappings, prefix) ? " (local mapping takes precedence)" : "";
+            return `Pinned ${prefix} -> ${rel}${note}`;
+          });
+        }
+        ctx.ui.toast.show({ title: "ocrun profiles", message, variant: "success" });
+      } catch (err) {
+        ctx.ui.toast.show({ title: "ocrun profiles", message: String(err), variant: "error" });
+      }
+    };
     const [enabled, setEnabled] = createSignal(readEnabled(profilesDir));
     const since = Date.now() - 5_000;
     const refresh = () => {
@@ -113,6 +185,13 @@ export default Plugin.define({
         return ctx.keymap.layer(() => ({
           mode: "global",
           commands: [
+            {
+              id: "ocrun.profiles.manage",
+              title: "Manage ocrun profiles",
+              group: "Session",
+              palette: true,
+              run: manage,
+            },
             {
               id: "ocrun.profiles.toggle",
               title: "Toggle ocrun profiles",

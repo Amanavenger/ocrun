@@ -3,9 +3,12 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { readNotices, readRawState, withStateLock } from "./state.ts";
+import {
+  MAX_PROFILE_BYTES, isValidProfileName, isValidRepo, isValidRef,
+  isValidRepoRelPath, writeFileAtomic, readNotices, readRawState, withStateLock,
+  importLocalProfile, removeLocalProfile,
+} from "./state.ts";
 
-const MAX_PROFILE_BYTES = 64 * 1024;
 const MAX_INDEX_BYTES = 512 * 1024;
 const GITHUB_API_BASE = "https://api.github.com";
 const GITHUB_RAW_BASE = "https://raw.githubusercontent.com";
@@ -13,8 +16,6 @@ const SYNC_COOLDOWN_MS = 10 * 60_000;
 const INDEX_ERROR_BACKOFF_MS = 60_000;
 const CONTEXT_FETCH_TIMEOUT_MS = 4_000;
 const MANUAL_SYNC_TIMEOUT_MS = 10_000;
-const NAME_RE = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,47}$/;
-const REPO_SEG_RE = /^[A-Za-z0-9_.-]+$/;
 const EXCLUDED_TREE_MD = new Set([
   "readme.md",
   "agents.md",
@@ -31,49 +32,6 @@ function resolveProfilesDir(): string {
   }
   const currentDir = path.dirname(fileURLToPath(import.meta.url));
   return path.resolve(currentDir, "../../../../../profiles");
-}
-
-function isValidProfileName(name: unknown): name is string {
-  if (typeof name !== "string") return false;
-  if (!NAME_RE.test(name)) return false;
-  if (name.startsWith(".") || name.endsWith(".") || name.includes("..")) return false;
-  return true;
-}
-
-function isValidRepo(repo: unknown): repo is string {
-  if (typeof repo !== "string") return false;
-  const parts = repo.split("/");
-  if (parts.length !== 2) return false;
-  return parts.every(
-    (seg) =>
-      seg.length > 0 &&
-      !seg.startsWith(".") &&
-      !seg.startsWith("-") &&
-      !seg.includes("..") &&
-      REPO_SEG_RE.test(seg),
-  );
-}
-
-function isValidRef(ref: unknown): ref is string {
-  if (typeof ref !== "string" || ref.length === 0) return false;
-  if (ref.startsWith("-") || ref.startsWith("/") || ref.endsWith("/")) return false;
-  if (ref.includes("..") || ref.includes("?") || ref.includes("#") || ref.includes("\\")) {
-    return false;
-  }
-  return !/[\s\x00-\x1f\x7f]/.test(ref);
-}
-
-function isValidRepoRelPath(rel: unknown, requireMd: boolean): rel is string {
-  if (typeof rel !== "string" || rel.length === 0) return false;
-  if (rel.startsWith("/") || rel.startsWith("-") || rel.includes("\\")) return false;
-  if (rel.includes("?") || rel.includes("#")) return false;
-  if (/[\x00-\x1f\x7f]/.test(rel)) return false;
-  const segs = rel.split("/");
-  for (const seg of segs) {
-    if (seg.length === 0 || seg === "." || seg === ".." || seg.startsWith(".")) return false;
-  }
-  if (requireMd && !rel.toLowerCase().endsWith(".md")) return false;
-  return true;
 }
 
 function encodePathSegments(relPath: string): string {
@@ -147,24 +105,6 @@ type HookDiagnostics = {
   lastError: string | null;
 };
 
-function sanitizePrefixPathMap(raw: unknown): Record<string, string> {
-  const out: Record<string, string> = {};
-  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-      if (
-        typeof k === "string" &&
-        k.length > 0 &&
-        !k.startsWith("-") &&
-        !/[\s\x00-\x1f\x7f]/.test(k) &&
-        isValidRepoRelPath(v, true)
-      ) {
-        out[k.toLowerCase()] = v;
-      }
-    }
-  }
-  return out;
-}
-
 function normalizeGitHubRepo(raw: string): string | null {
   if (!raw || raw.startsWith("-") || /[\s\x00-\x1f\x7f]/.test(raw)) return null;
   let slug = raw;
@@ -192,8 +132,8 @@ function sanitizeRemote(raw: unknown): RemoteProfileConfig | undefined {
   const manifestPath = isValidRepoRelPath(obj.manifestPath, false)
     ? obj.manifestPath
     : "manifest.json";
-  const mappings = sanitizePrefixPathMap(obj.mappings);
-  const pins = sanitizePrefixPathMap(obj.pins);
+  const mappings = (obj.mappings ?? {}) as Record<string, string>;
+  const pins = (obj.pins ?? {}) as Record<string, string>;
   const files: Record<string, RemoteCachedFile> = {};
   if (obj.files && typeof obj.files === "object" && !Array.isArray(obj.files)) {
     for (const [rel, entry] of Object.entries(obj.files as Record<string, unknown>)) {
@@ -237,51 +177,12 @@ function readState(profilesDir: string): StateReadResult {
     const parsed = readRawState(profilesDir);
     if (!parsed) return { state: null, error: null };
     const enabled = parsed.enabled === true;
-    const mappings: Record<string, string> = {};
-    if (parsed.mappings && typeof parsed.mappings === "object" && !Array.isArray(parsed.mappings)) {
-      for (const [k, v] of Object.entries(parsed.mappings)) {
-        if (typeof k === "string" && k.length > 0 && isValidProfileName(v)) {
-          mappings[k.toLowerCase()] = v;
-        }
-      }
-    }
+    const mappings = parsed.mappings ?? {};
     const remote = sanitizeRemote(parsed.remote);
-    if (Object.keys(mappings).length !== Object.keys(parsed.mappings ?? {}).length ||
-        (parsed.remote != null && (!remote ||
-          remote.ref !== (parsed.remote.ref ?? "main") ||
-          remote.manifestPath !== (parsed.remote.manifestPath ?? "manifest.json") ||
-          Object.keys(remote.mappings).length !== Object.keys(parsed.remote.mappings ?? {}).length ||
-          Object.keys(remote.pins).length !== Object.keys(parsed.remote.pins ?? {}).length ||
-          Object.keys(remote.files).length !== Object.keys(parsed.remote.files ?? {}).length))) {
-      throw new Error("invalid profile state");
-    }
     const state: ProfileState = remote ? { enabled, mappings, remote } : { enabled, mappings };
     return { state, error: null };
   } catch (err: any) {
     return { state: null, error: err instanceof Error ? err.message : String(err) };
-  }
-}
-
-function writeFileAtomic(targetDir: string, targetName: string, body: string): void {
-  fs.mkdirSync(targetDir, { recursive: true, mode: 0o700 });
-  try {
-    fs.chmodSync(targetDir, 0o700);
-  } catch {}
-  const target = path.join(targetDir, targetName);
-  const tmp = path.join(
-    targetDir,
-    `.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(6).toString("hex")}`,
-  );
-  fs.writeFileSync(tmp, body, { encoding: "utf8", mode: 0o600, flag: "wx" });
-  try {
-    fs.chmodSync(tmp, 0o600);
-    fs.renameSync(tmp, target);
-    fs.chmodSync(target, 0o600);
-  } catch (err) {
-    try {
-      fs.unlinkSync(tmp);
-    } catch {}
-    throw err;
   }
 }
 
@@ -1091,7 +992,17 @@ export default Plugin.define({
         const arg = rawArg.toLowerCase();
         let message: string;
         try {
-          if (arg === "on" || arg === "off" || arg === "toggle") {
+          if (/^(add|set)(?:\s|$)/i.test(rawArg)) {
+            const rest = rawArg.replace(/^\S+\s*/, "");
+            if (!rest) return "Usage: /ocprofile add [model-prefix] <path-to.md> (alias: set)";
+            const pair = rest.match(/^([^'"\s]\S*)\s+(.+)$/s);
+            return importLocalProfile(profilesDir, ctx.location?.directory ?? process.cwd(),
+              pair?.[2] ?? rest, pair?.[1]);
+          } else if (/^(remove|unset)(?:\s|$)/i.test(rawArg)) {
+            const prefix = rawArg.replace(/^\S+\s*/, "");
+            if (!prefix) return "Usage: /ocprofile remove <model-prefix> (alias: unset)";
+            return removeLocalProfile(profilesDir, prefix);
+          } else if (arg === "on" || arg === "off" || arg === "toggle") {
             const next = editState(profilesDir, (current) => {
               current.enabled = arg === "toggle" ? !current.enabled : arg === "on";
             });
@@ -1221,7 +1132,9 @@ export default Plugin.define({
             message = formatStatus(state, diag, error);
           } else {
             message =
-              "Usage: /ocprofile [on|off|toggle|sync|status|repo set|pin|unpin|show|clear]";
+              "Usage: /ocprofile [on|off|toggle|sync|status|repo set|pin|unpin|show|clear]\n" +
+              "/ocprofile add [model-prefix] <path-to.md> (alias: set)\n" +
+              "/ocprofile remove <model-prefix> (alias: unset)";
           }
           return message;
         } catch (err) {
@@ -1231,7 +1144,7 @@ export default Plugin.define({
       editor.add({
         name: "ocprofile",
         description:
-          "Manage ocrun per-model instruction profiles [on|off|toggle|sync|status|repo set|pin|unpin|show|clear]",
+          "Manage ocrun per-model instruction profiles [add|remove|on|off|toggle|sync|status|repo set|pin|unpin|show|clear]",
         execute: async (input) => {
           const message = await commandMessage((input.prompt?.text ?? "").trim());
           await ctx.session.synthetic({

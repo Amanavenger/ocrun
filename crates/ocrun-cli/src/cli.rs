@@ -225,6 +225,13 @@ pub(crate) enum BypassCommand {
 pub(crate) enum ProfileCommand {
     On,
     Off,
+    /// Import a Markdown profile, defaulting the model prefix to its filename stem.
+    Add {
+        #[arg(value_name = "FILE.md", allow_hyphen_values = true)]
+        path: String,
+        #[arg(allow_hyphen_values = true)]
+        model_prefix: Option<String>,
+    },
     Set {
         #[arg(allow_hyphen_values = true)]
         model_prefix: String,

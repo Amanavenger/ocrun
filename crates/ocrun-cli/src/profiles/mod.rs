@@ -455,6 +455,42 @@ pub(crate) fn set_profiles_enabled(base: &Path, enabled: bool) -> Result<Profile
     Ok(state)
 }
 
+pub(crate) fn add_profile_mapping(
+    base: &Path,
+    path: &str,
+    prefix: Option<&str>,
+) -> Result<(String, String, usize), String> {
+    let stem = Path::new(path).file_stem().and_then(|s| s.to_str());
+    set_profile_mapping(base, prefix.or(stem).unwrap_or_default(), path)
+}
+
+#[test]
+fn profile_add_infers_or_overrides_prefix_and_rejects_invalid_stems() {
+    let base = std::env::temp_dir().join(format!("ocrun-add-{}", std::process::id()));
+    fs::create_dir_all(&base).unwrap();
+    let add = |file: &str, prefix: Option<&str>| {
+        let source = base.join(file);
+        fs::write(&source, "guide").unwrap();
+        let args = ["ocrun", "profile", "add", source.to_str().unwrap()];
+        let cli = Cli::try_parse_from(args.into_iter().chain(prefix)).unwrap();
+        let Some(Commands::Profile {
+            command: ProfileCommand::Add { path, model_prefix },
+        }) = cli.command
+        else {
+            panic!("expected profile add")
+        };
+        add_profile_mapping(&base, &path, model_prefix.as_deref())
+    };
+    assert_eq!(add("Guide.md", None).unwrap().0, "guide");
+    assert_eq!(add("Guide.md", Some("P/X")).unwrap().0, "p/x");
+    assert!(add("bad..stem.md", None).is_err());
+    let state = load_profile_state(&base);
+    assert_eq!(state.mappings.len(), 2);
+    assert_eq!(state.mappings["guide"], "Guide");
+    assert_eq!(state.mappings["p/x"], "Guide");
+    fs::remove_dir_all(base).unwrap();
+}
+
 pub(crate) fn set_profile_mapping(
     base: &Path,
     raw_prefix: &str,
