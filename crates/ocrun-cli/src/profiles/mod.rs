@@ -3,8 +3,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 pub(crate) const MAX_PROFILE_BYTES: usize = 64 * 1024;
 const DEFAULT_REMOTE_REF: &str = "main";
@@ -211,12 +214,40 @@ fn write_private_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> 
     Ok(())
 }
 
+fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        a.dev() == b.dev() && a.ino() == b.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        a.is_dir() == b.is_dir() && a.created().ok() == b.created().ok()
+    }
+}
+
+// Only treat case variants as aliases if this filesystem resolves both names
+// to the same file. On case-sensitive volumes both names can be in use.
+fn same_profile(base: &Path, a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if !a.eq_ignore_ascii_case(b) {
+        return false;
+    }
+    let metadata = |name| fs::metadata(profile_file_path(base, name));
+    matches!((metadata(a), metadata(b)), (Ok(x), Ok(y)) if same_file(&x, &y))
+}
+
 fn remove_unreferenced_profile(
     base: &Path,
     name: &str,
     mappings: &BTreeMap<String, String>,
 ) -> Result<(), String> {
-    if validate_profile_name(name).is_err() || mappings.values().any(|mapped| mapped == name) {
+    if validate_profile_name(name).is_err()
+        || mappings
+            .values()
+            .any(|mapped| same_profile(base, name, mapped))
+    {
         return Ok(());
     }
     match fs::remove_file(profile_file_path(base, name)) {
@@ -238,10 +269,16 @@ fn remove_remote_dir(base: &Path) -> Result<(), String> {
 }
 
 // Shared with the server and TUI plugins. Never hold this across network I/O.
-struct ProfileLock(PathBuf);
+struct ProfileLock(PathBuf, fs::File);
 
 impl Drop for ProfileLock {
     fn drop(&mut self) {
+        // A paused owner must not release its successor's lock.
+        if !matches!((self.1.metadata(), fs::symlink_metadata(&self.0)),
+            (Ok(held), Ok(current)) if same_file(&held, &current))
+        {
+            return;
+        }
         let _ = fs::remove_dir(&self.0);
     }
 }
@@ -251,19 +288,114 @@ fn locked_state(base: &Path) -> Result<(ProfileLock, ProfileState), String> {
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     set_private_dir(&dir);
     let path = dir.join(".state.lock");
-    for _ in 0..100 {
+    let deadline = Instant::now() + Duration::from_millis(250);
+    loop {
         match fs::create_dir(&path) {
             Ok(()) => {
-                let lock = ProfileLock(path);
+                let handle = fs::File::open(&path).map_err(|e| {
+                    let _ = fs::remove_dir(&path);
+                    format!("could not open profile lock: {e}")
+                })?;
+                let lock = ProfileLock(path, handle);
                 return Ok((lock, read_profile_state(base)?));
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                if Instant::now() >= deadline {
+                    return Err(format!("profile state busy: {}", path.display()));
+                }
+                if let Ok(meta) = fs::symlink_metadata(&path)
+                    && meta.is_dir()
+                    && let Ok(modified) = meta.modified()
+                    && modified
+                        .elapsed()
+                        .is_ok_and(|age| age > Duration::from_secs(15))
+                    && let Ok(current) = fs::symlink_metadata(&path)
+                    && current.modified().ok() == Some(modified)
+                    && same_file(&meta, &current)
+                    && fs::remove_dir(&path).is_ok()
+                {
+                    continue;
+                }
+                std::thread::sleep(Duration::from_millis(5));
             }
             Err(e) => return Err(format!("could not lock profile state: {e}")),
         }
     }
-    Err(format!("profile state busy: {}", path.display()))
+}
+
+#[cfg(unix)]
+#[test]
+fn profile_lock_retries_and_reclaims_only_stale_directories() {
+    let base = std::env::temp_dir().join(format!("ocrun-lock-{}", std::process::id()));
+    let path = profiles_dir(&base).join(".state.lock");
+    let (held, _) = locked_state(&base).unwrap();
+    let start = Instant::now();
+    assert!(
+        set_profiles_enabled(&base, true)
+            .unwrap_err()
+            .contains("busy")
+    );
+    assert!((Duration::from_millis(200)..Duration::from_secs(1)).contains(&start.elapsed()));
+    assert!(!profiles_state_path(&base).exists());
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(25));
+        drop(held);
+    });
+    set_profiles_enabled(&base, true).unwrap();
+    release.join().unwrap();
+
+    let (abandoned, _) = locked_state(&base).unwrap();
+    abandoned
+        .1
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(16))
+        .unwrap();
+    let (successor, state) = locked_state(&base).unwrap();
+    assert!(state.enabled);
+    drop(abandoned);
+    assert!(path.is_dir());
+    drop(successor);
+    assert!(!path.exists());
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn profile_import_protects_shared_names_and_case_only_replacements() {
+    let base = std::env::temp_dir().join(format!("ocrun-names-{}", std::process::id()));
+    fs::create_dir_all(&base).unwrap();
+    let source = base.join("Guide.md");
+    let alias = base.join("guide.md");
+    let import = |prefix, file: &Path| set_profile_mapping(&base, prefix, file.to_str().unwrap());
+    fs::write(&source, "first").unwrap();
+    import("one", &source).unwrap();
+    import("two", &source).unwrap();
+    let before = load_profile_state(&base);
+    fs::write(&source, "other").unwrap();
+    for prefix in ["one", "three"] {
+        assert!(
+            import(prefix, &source)
+                .unwrap_err()
+                .contains("rename the source file")
+        );
+    }
+    assert_eq!(load_profile_state(&base), before);
+    assert_eq!(
+        fs::read(profile_file_path(&base, "Guide")).unwrap(),
+        b"first"
+    );
+    let insensitive = alias.exists();
+    fs::write(&alias, "other").unwrap();
+    if insensitive {
+        assert!(import("three", &alias).is_err());
+    }
+    unset_profile_mapping(&base, "two").unwrap();
+    import("one", &alias).unwrap();
+    assert_eq!(load_profile_state(&base).mappings["one"], "guide");
+    assert_eq!(
+        fs::read(profile_file_path(&base, "guide")).unwrap(),
+        b"other"
+    );
+    assert_eq!(profile_file_path(&base, "Guide").exists(), insensitive);
+    fs::remove_dir_all(base).unwrap();
 }
 
 fn read_profile_state(base: &Path) -> Result<ProfileState, String> {
@@ -369,6 +501,23 @@ pub(crate) fn set_profile_mapping(
     }
     let dest = profile_file_path(base, name);
     let (_lock, mut state) = locked_state(base)?;
+    if let Some((other, _)) = state
+        .mappings
+        .iter()
+        .find(|(key, mapped)| **key != prefix && same_profile(base, name, mapped))
+    {
+        match fs::read(&dest) {
+            Ok(existing) if existing != bytes => {
+                return Err(format!(
+                    "profile '{name}.md' is already used by prefix '{other}' with different contents; rename the source file and retry"
+                ));
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("could not compare profile '{name}': {e}"));
+            }
+            _ => {}
+        }
+    }
     write_private_file_atomic(&dest, &bytes)?;
     let previous = state.mappings.insert(prefix.clone(), name.to_owned());
     save_profile_state(base, &state)?;

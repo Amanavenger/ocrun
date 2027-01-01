@@ -1160,6 +1160,70 @@ pub(crate) fn select_fallback_model<'a>(
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn model_child_uses_resolved_home_across_workdir_changes() {
+        // Change cwd only in an isolated test process, before resolving the root there.
+        const TEST: &str = "models::tests::model_child_uses_resolved_home_across_workdir_changes";
+        if let Some(expected) = std::env::var_os("OCRUN_TEST_ROOT") {
+            let base = base_dir().unwrap();
+            assert_eq!(base, PathBuf::from(expected));
+            ensure_dirs(&base).unwrap();
+            let workdir = engine_dir(&base, "data");
+            std::env::set_current_dir(&workdir).unwrap();
+            assert_eq!(base_dir().unwrap(), base);
+            assert_eq!(default_usque_config_path(), base.join("usque-config.json"));
+            for json in ["{}", r#"{"usqueConfig":""}"#] {
+                fs::write(config_path(&base), json).unwrap();
+                assert_eq!(
+                    usque_config_path(&load_config(&base).unwrap()),
+                    base.join("usque-config.json")
+                );
+            }
+            fs::write(config_path(&base), r#"{"usqueConfig":"custom/path.json"}"#).unwrap();
+            assert_eq!(load_config(&base).unwrap().usque_config, "custom/path.json");
+            let env = run_opencode_command(Path::new("/usr/bin/env"), &base, &workdir, None, &[])
+                .unwrap();
+            for (key, path) in [
+                ("OCRUN_HOME", base.clone()),
+                ("XDG_DATA_HOME", workdir),
+                ("OCRUN_PROFILES_DIR", profiles_dir(&base)),
+            ] {
+                assert!(
+                    env.text
+                        .lines()
+                        .any(|line| line == format!("{key}={}", path.display()))
+                );
+            }
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("ocrun-root-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        for (root, expected) in [
+            (Some("isolated"), "isolated"),
+            (None, "home/.local/share/ocrun"),
+        ] {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .current_dir(&dir)
+                .args(["--exact", TEST])
+                .env_remove("OCRUN_HOME")
+                .env("HOME", "home")
+                .env("OCRUN_TEST_ROOT", dir.join(expected));
+            if let Some(root) = root {
+                command.env("OCRUN_HOME", root);
+            }
+            let result = command.output().unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stdout)
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn parses_verbose_catalog_ids_and_metadata() {
         let output = r#"opencode/free-chat

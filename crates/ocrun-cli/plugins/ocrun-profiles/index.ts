@@ -514,12 +514,17 @@ function updateRemoteState(
   });
 }
 
+function requestSignal(deadlineMs: number): AbortSignal {
+  const remaining = deadlineMs - Date.now();
+  if (remaining <= 0) throw new Error("profile fetch deadline exceeded");
+  return AbortSignal.timeout(remaining);
+}
+
 async function refreshRemoteIndex(
   profilesDir: string,
   remote: RemoteProfileConfig,
   deadlineMs: number,
 ): Promise<{ ok: boolean; status: string; error: string | null }> {
-  const remaining = () => Math.max(0, deadlineMs - Date.now());
   const manifestUrl = assertAllowedGitHubUrl(
     `${GITHUB_RAW_BASE}/${remote.repo}/${encodePathSegments(remote.ref)}/${encodePathSegments(remote.manifestPath)}`,
   );
@@ -531,7 +536,7 @@ async function refreshRemoteIndex(
   try {
     res = await fetch(manifestUrl, {
       headers: manifestHeaders,
-      signal: AbortSignal.timeout(remaining()),
+      signal: requestSignal(deadlineMs),
     });
     if (res.url) {
       assertAllowedGitHubUrl(res.url);
@@ -596,7 +601,7 @@ async function refreshRemoteIndex(
   try {
     treeRes = await fetch(treeUrl, {
       headers: treeHeaders,
-      signal: AbortSignal.timeout(remaining()),
+      signal: requestSignal(deadlineMs),
     });
     if (treeRes.url) {
       assertAllowedGitHubUrl(treeRes.url);
@@ -684,7 +689,7 @@ async function fetchRemoteFile(
   try {
     res = await fetch(url, {
       headers,
-      signal: AbortSignal.timeout(Math.max(0, deadlineMs - Date.now())),
+      signal: requestSignal(deadlineMs),
     });
     if (res.url) {
       assertAllowedGitHubUrl(res.url);
@@ -704,7 +709,17 @@ async function fetchRemoteFile(
     const entry = current.files[relPath];
     const text = headers["If-None-Match"] && entry?.etag === existing.etag
       ? cachedText(remoteDir, relPath, entry) : null;
-    if (text) return { status: "unchanged", text, error: null };
+    if (text) {
+      updateRemoteState(profilesDir, remote, (r) => {
+        if (!referencedRemotePaths(r).has(relPath) ||
+            JSON.stringify(r.files[relPath]) !== JSON.stringify(existing)) {
+          throw new Error("profile reference or cache changed during sync");
+        }
+        r.files[relPath].updatedMs = Date.now();
+        r.lastError = "";
+      });
+      return { status: "unchanged", text, error: null };
+    }
     if (!retried && Date.now() < deadlineMs) {
       return fetchRemoteFile(profilesDir, current, relPath, deadlineMs, true, true);
     }
@@ -852,7 +867,8 @@ export default Plugin.define({
       lastError: null,
     };
     const notifiedMissing = new Set<string>();
-    let activeSync: Promise<unknown> | null = null;
+    let backgroundIndex: Promise<unknown> | null = null;
+    const activeFiles = new Set<string>();
     let lastFailedIndexAttemptMs = 0;
 
     const canAttemptIndexRefresh = (nowMs: number) =>
@@ -873,48 +889,34 @@ export default Plugin.define({
       profilesDir: string,
       model?: { providerID: string; id: string },
     ) => {
-      if (activeSync) return;
-      if (!canAttemptIndexRefresh(Date.now())) return;
-      activeSync = (async () => {
+      void (async () => {
         const current = readState(profilesDir).state?.remote;
         if (!current) return;
-        const idx = await refreshIndexTracked(
-          profilesDir,
-          current,
-          Date.now() + MANUAL_SYNC_TIMEOUT_MS,
-        );
-        if (!idx.ok) return;
-        const refreshed = readState(profilesDir).state?.remote;
-        if (!sameSource(refreshed, current)) return;
-        if (model) {
-          const resolvedRel = matchRemoteProfile(model.providerID, model.id, refreshed);
-          if (resolvedRel) {
-            await fetchRemoteFile(
-              profilesDir,
-              refreshed,
-              resolvedRel,
-              Date.now() + MANUAL_SYNC_TIMEOUT_MS,
-            );
-          }
-          return;
+        const now = Date.now();
+        if (now - current.lastSyncMs >= SYNC_COOLDOWN_MS && canAttemptIndexRefresh(now)) {
+          backgroundIndex ??= refreshIndexTracked(profilesDir, current, now + MANUAL_SYNC_TIMEOUT_MS)
+            .finally(() => { backgroundIndex = null; });
+          await backgroundIndex;
         }
+        const state = readState(profilesDir).state;
+        if (!state?.enabled || !sameSource(state.remote, current)) return;
+        const refreshed = state.remote;
         const referenced = referencedRemotePaths(refreshed);
-        const cachedTargets = Object.keys(refreshed.files)
-          .filter((rel) => referenced.has(rel))
-          .sort();
-        for (const relPath of cachedTargets) {
-          await fetchRemoteFile(
-            profilesDir,
-            refreshed,
-            relPath,
-            Date.now() + MANUAL_SYNC_TIMEOUT_MS,
-          );
+        const targets = model
+          ? [matchRemoteProfile(model.providerID, model.id, refreshed)]
+          : Object.keys(refreshed.files).sort();
+        for (const relPath of targets) {
+          if (!relPath || !referenced.has(relPath) || activeFiles.has(relPath)) continue;
+          const cached = refreshed.files[relPath];
+          if (cached && Date.now() - cached.updatedMs < SYNC_COOLDOWN_MS) continue;
+          activeFiles.add(relPath);
+          try {
+            await fetchRemoteFile(profilesDir, refreshed, relPath, Date.now() + MANUAL_SYNC_TIMEOUT_MS);
+          } finally {
+            activeFiles.delete(relPath);
+          }
         }
-      })()
-        .catch(() => {})
-        .finally(() => {
-          activeSync = null;
-        });
+      })().catch(() => {});
     };
 
     const emitMissingNotice = (
@@ -1010,8 +1012,8 @@ export default Plugin.define({
             diag.lastOutcome = `matched remote ${matchedRel}`;
             diag.lastError = null;
             if (
-              now - state.remote.lastSyncMs >= SYNC_COOLDOWN_MS &&
-              canAttemptIndexRefresh(now)
+              now - cached.updatedMs >= SYNC_COOLDOWN_MS ||
+              (now - state.remote.lastSyncMs >= SYNC_COOLDOWN_MS && canAttemptIndexRefresh(now))
             ) {
               triggerBackgroundSync(profilesDir, {
                 providerID: model.providerID,
@@ -1091,11 +1093,7 @@ export default Plugin.define({
             const next = editState(profilesDir, (current) => {
               current.enabled = arg === "toggle" ? !current.enabled : arg === "on";
             });
-            if (
-              next.enabled &&
-              next.remote &&
-              Date.now() - next.remote.lastSyncMs >= SYNC_COOLDOWN_MS
-            ) {
+            if (next.enabled && next.remote) {
               triggerBackgroundSync(profilesDir);
             }
             message = formatStatus(next, diag);

@@ -22,6 +22,8 @@ pub const IP_BLOCK_QUARANTINE_MS: i64 = 24 * 60 * 60_000;
 /// First candidate cooldown after a transport failure; doubles with consecutive failures.
 pub const CANDIDATE_BASE_COOLDOWN_MS: i64 = 60_000;
 pub const CANDIDATE_MAX_COOLDOWN_MS: i64 = 10 * 60_000;
+// Keep recent failure counts across eligible retries, including after the longest wait.
+const CANDIDATE_HISTORY_MS: i64 = 30 * 60_000;
 /// Rolling window for the hourly rotation budget (1 hour).
 pub const ROTATION_WINDOW_MS: u64 = 3_600_000;
 const MAX_BUCKETS: usize = 512;
@@ -90,6 +92,12 @@ pub struct CandidateState {
     pub cooldown_until_ms: i64,
     pub failures: u32,
     pub last_failure_ms: i64,
+}
+
+impl CandidateState {
+    fn recent_failure(&self, now: i64) -> bool {
+        self.failures > 0 && now.saturating_sub(self.last_failure_ms) < CANDIDATE_HISTORY_MS
+    }
 }
 
 // Backends keep a snapshot while doing network I/O. Replay only their observations
@@ -265,7 +273,7 @@ impl Ledger {
             self.buckets.retain(|key, _| keep.contains(key));
         }
         self.candidates
-            .retain(|_, state| state.cooldown_until_ms > now);
+            .retain(|_, state| state.cooldown_until_ms > now || state.recent_failure(now));
         if self.candidates.len() > MAX_CANDIDATES {
             let mut entries: Vec<(String, i64)> = self
                 .candidates
@@ -360,8 +368,6 @@ impl Ledger {
         state.blocked_until_ms = 0;
         state.last_works_ms = now;
         state.last_seen_ms = now;
-        self.candidates
-            .retain(|_, item| item.cooldown_until_ms > now);
     }
 
     pub fn mark_quota(&mut self, key: &str, now: i64) {
@@ -397,6 +403,9 @@ impl Ledger {
     pub fn mark_candidate_failure(&mut self, key: &str, now: i64) -> i64 {
         self.pending.push(Observation::Failure(key.into(), now));
         let state = self.candidates.entry(key.to_owned()).or_default();
+        if !state.recent_failure(now) {
+            state.failures = 0;
+        }
         state.failures = state.failures.saturating_add(1);
         state.last_failure_ms = now;
         let shift = state.failures.saturating_sub(1).min(4);
@@ -411,6 +420,9 @@ impl Ledger {
         self.pending
             .push(Observation::Cool(key.into(), now, cooldown_ms));
         let state = self.candidates.entry(key.to_owned()).or_default();
+        if !state.recent_failure(now) {
+            state.failures = 0;
+        }
         state.last_failure_ms = now;
         state.cooldown_until_ms = state.cooldown_until_ms.max(now.saturating_add(cooldown_ms));
     }
@@ -454,6 +466,35 @@ fn rune_time(ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expired_cooldown_keeps_backoff_across_save_until_decay_or_success() {
+        let dir = std::env::temp_dir().join(format!("ocrun-decay-{}", std::process::id()));
+        let path = dir.join("ledger.json");
+        Ledger::clear(&path).unwrap();
+        let now = now_ms();
+        let mut ledger = Ledger::default();
+        ledger.mark_candidate_failure("retry", now - CANDIDATE_BASE_COOLDOWN_MS - 1);
+        ledger.mark_works("other", now);
+        ledger.save(&path).unwrap();
+        let mut ledger = Ledger::load(&path);
+        assert!(!ledger.candidate_cooling("retry", now));
+        assert_eq!(
+            ledger.mark_candidate_failure("retry", now),
+            now + 2 * CANDIDATE_BASE_COOLDOWN_MS
+        );
+        let later = now + CANDIDATE_HISTORY_MS;
+        let mut pruned = ledger.clone();
+        pruned.prune(later);
+        assert!(!pruned.candidates.contains_key("retry"));
+        assert_eq!(
+            ledger.mark_candidate_failure("retry", later),
+            later + CANDIDATE_BASE_COOLDOWN_MS
+        );
+        ledger.mark_candidate_ok("retry");
+        assert!(!ledger.candidates.contains_key("retry"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn concurrent_admission_and_stale_observations_share_one_lock() {

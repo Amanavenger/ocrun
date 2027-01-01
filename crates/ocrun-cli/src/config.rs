@@ -233,7 +233,7 @@ impl Default for Config {
             warp_last_rotation_ms: 0,
             warp_trusted_flags: 0,
             warp_port: 40000,
-            usque_config: default_usque_config_path().to_string_lossy().into_owned(),
+            usque_config: String::new(),
             usque_port: 40000,
             ssh_targets: Vec::new(),
             ssh_active: String::new(),
@@ -249,11 +249,16 @@ impl Default for Config {
     }
 }
 pub(crate) fn base_dir() -> Result<PathBuf, String> {
-    if let Some(p) = std::env::var_os("OCRUN_HOME") {
-        return Ok(PathBuf::from(p));
-    }
-    let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
-    Ok(PathBuf::from(home).join(".local/share/ocrun"))
+    static ROOT: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let root = match std::env::var_os("OCRUN_HOME") {
+            Some(path) => PathBuf::from(path),
+            None => PathBuf::from(std::env::var_os("HOME").ok_or("HOME is not set")?)
+                .join(".local/share/ocrun"),
+        };
+        std::path::absolute(root).map_err(|e| format!("could not resolve ocrun state root: {e}"))
+    })
+    .clone()
 }
 pub(crate) fn engine_dir(base: &Path, name: &str) -> PathBuf {
     base.join("engine").join(name)
@@ -264,12 +269,19 @@ pub(crate) fn config_path(base: &Path) -> PathBuf {
 }
 pub(crate) fn load_config(base: &Path) -> Result<Config, String> {
     let p = config_path(base);
-    let bytes = match fs::read(&p) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
+    let mut config: Config = match fs::read(&p) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|e| format!("egress settings are invalid JSON: {e}"))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
         Err(e) => return Err(format!("could not read egress settings: {e}")),
     };
-    serde_json::from_slice(&bytes).map_err(|e| format!("egress settings are invalid JSON: {e}"))
+    if config.usque_config.is_empty() {
+        config.usque_config = base
+            .join("usque-config.json")
+            .to_string_lossy()
+            .into_owned();
+    }
+    Ok(config)
 }
 pub(crate) fn update_config<T>(
     base: &Path,
@@ -325,6 +337,7 @@ pub(crate) fn ensure_dirs(base: &Path) -> Result<(), String> {
 }
 pub(crate) fn engine_env(cmd: &mut Command, base: &Path) -> Result<(), String> {
     ensure_isolated_service_port(base)?;
+    cmd.env("OCRUN_HOME", base);
     cmd.env("XDG_CONFIG_HOME", engine_dir(base, "config"));
     cmd.env("XDG_DATA_HOME", engine_dir(base, "data"));
     cmd.env("XDG_STATE_HOME", engine_dir(base, "state"));
@@ -355,10 +368,7 @@ pub(crate) fn warp_port(config: &Config) -> u16 {
     }
 }
 pub(crate) fn default_usque_config_path() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default()
-        .join(".local/share/ocrun/usque-config.json")
+    base_dir().unwrap_or_default().join("usque-config.json")
 }
 pub(crate) fn usque_config_path(config: &Config) -> PathBuf {
     if config.usque_config.is_empty() {

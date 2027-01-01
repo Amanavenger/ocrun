@@ -470,7 +470,8 @@ fn handle_client(mut client: TcpStream, state: Arc<State>, stop: &AtomicBool) ->
             .to_ascii_lowercase();
         if matches!(
             name.as_str(),
-            "proxy-connection"
+            "host"
+                | "proxy-connection"
                 | "proxy-authorization"
                 | "proxy-authenticate"
                 | "connection"
@@ -561,14 +562,19 @@ fn handle_client(mut client: TcpStream, state: Arc<State>, stop: &AtomicBool) ->
         relay(client, tunnel, rest, &activity);
         return Ok(());
     };
+    let authority = http_authority(&host, port);
     let request = if upstream.as_ref().is_none_or(ProxySpec::is_socks) {
-        format!("{method} {origin} {version}\r\n{filtered}Connection: close\r\n\r\n")
+        format!(
+            "{method} {origin} {version}\r\nHost: {authority}\r\n{filtered}Connection: close\r\n\r\n"
+        )
     } else {
-        let absolute = absolute_http_url(&host, port, &origin);
+        let absolute = format!("http://{authority}{origin}");
         let auth = proxy_auth_header(upstream.as_ref().expect("upstream route"))
             .map(|value| format!("Proxy-Authorization: {value}\r\n"))
             .unwrap_or_default();
-        format!("{method} {absolute} {version}\r\n{filtered}{auth}Connection: close\r\n\r\n")
+        format!(
+            "{method} {absolute} {version}\r\nHost: {authority}\r\n{filtered}{auth}Connection: close\r\n\r\n"
+        )
     };
     if let Err(err) = tunnel
         .remote
@@ -689,16 +695,13 @@ fn format_authority(host: &str, port: u16) -> String {
     }
 }
 
-fn absolute_http_url(host: &str, port: u16, origin: &str) -> String {
-    let host = if host.contains(':') {
+fn http_authority(host: &str, port: u16) -> String {
+    if port != 80 {
+        format_authority(host, port)
+    } else if host.contains(':') {
         format!("[{host}]")
     } else {
         host.to_owned()
-    };
-    if port == 80 {
-        format!("http://{host}{origin}")
-    } else {
-        format!("http://{host}:{port}{origin}")
     }
 }
 
@@ -1394,6 +1397,7 @@ fn parse_absolute_uri(target: &str) -> Option<(String, u16, String)> {
     let tail = &rest[split..];
     let authority = authority.rsplit('@').next().unwrap_or(authority);
     let (host, port) = parse_host_port(authority, 80)?;
+    let host = crate::bypass::normalize_target_host(&host)?;
     let origin = if tail.is_empty() {
         "/".to_owned()
     } else if tail.starts_with('?') {
@@ -1797,7 +1801,7 @@ mod tests {
         let mut plain = connect_client(&gateway);
         plain
             .write_all(
-                b"GET http://example.test/path?q=1 HTTP/1.1\r\nHost: example.test\r\nProxy-Connection: keep-alive\r\nProxy-Authorization: Basic leaked\r\nUser-Agent: probe\r\n\r\n",
+                b"GET http://EXAMPLE.test:80/path?q=1 HTTP/1.1\r\nHost: wrong.test\r\nhOsT: other.test\r\nProxy-Connection: keep-alive\r\nProxy-Authorization: Basic leaked\r\nUser-Agent: probe\r\n\r\n",
             )
             .unwrap();
         plain.shutdown(Shutdown::Write).unwrap();
@@ -1805,6 +1809,8 @@ mod tests {
         plain.read_to_end(&mut reply).unwrap();
         let reply = String::from_utf8_lossy(&reply);
         assert!(reply.starts_with("GET /path?q=1 HTTP/1.1\r\n"), "{reply}");
+        assert_eq!(reply.to_ascii_lowercase().matches("\r\nhost:").count(), 1);
+        assert!(reply.contains("\r\nHost: example.test\r\n"));
         assert!(reply.contains("User-Agent: probe\r\n"), "{reply}");
         assert!(reply.contains("Connection: close\r\n"), "{reply}");
         assert!(
@@ -1854,7 +1860,7 @@ mod tests {
         let mut plain = connect_client(&gateway);
         plain
             .write_all(
-                b"GET http://example.test:8080/hello?x=1 HTTP/1.1\r\nHost: example.test:8080\r\nProxy-Authorization: Basic leaked\r\nProxy-Connection: keep-alive\r\nUser-Agent: probe\r\n\r\n",
+                b"GET http://example.test:8080/hello?x=1 HTTP/1.1\r\nProxy-Authorization: Basic leaked\r\nProxy-Connection: keep-alive\r\nUser-Agent: probe\r\n\r\n",
             )
             .unwrap();
         plain.shutdown(Shutdown::Write).unwrap();
@@ -1880,6 +1886,18 @@ mod tests {
             records[1].request_line,
             "GET http://example.test:8080/hello?x=1 HTTP/1.1"
         );
+        assert_eq!(
+            records[1]
+                .headers
+                .iter()
+                .filter(|(k, _)| k == "host")
+                .map(|(_, v)| v.as_str())
+                .collect::<Vec<_>>(),
+            ["example.test:8080"]
+        );
+        let (host, port, _) = parse_absolute_uri("http://[2001:0db8::1]:8080/").unwrap();
+        assert_eq!(http_authority(&host, port), "[2001:db8::1]:8080");
+        assert_eq!(http_authority(&host, 80), "[2001:db8::1]");
         assert!(
             records[1]
                 .headers

@@ -438,13 +438,13 @@ pub(crate) fn status(base: &Path, config: &Config, as_json: bool) -> Result<(), 
             let raw = load_auto_limit_state_raw(base);
             let owner_alive = raw.owner_pid.is_none_or(is_process_alive);
             let mut persisted = normalize_auto_limit_snapshot(raw, ctl_err_kind, owner_alive);
+            CooldownPolicy::restore(&mut persisted, Instant::now(), now);
             persisted.enabled = config.auto_rotate;
             persisted
         });
-    if live.is_none()
-        && auto_rotate
-            .cooldown_until_ms
-            .is_some_and(|until| until <= now)
+    if auto_rotate
+        .cooldown_until_ms
+        .is_some_and(|until| until <= now)
     {
         auto_rotate.cooldown_until_ms = None;
     }

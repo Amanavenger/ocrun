@@ -694,7 +694,7 @@ pub(crate) fn sync_remote_profiles_with_endpoints(
         .cloned()
         .collect();
     let mut updated = 0usize;
-    let mut unchanged = 0usize;
+    let mut unchanged = Vec::new();
     let mut failed = 0usize;
     let mut last_file_error = String::new();
 
@@ -719,7 +719,7 @@ pub(crate) fn sync_remote_profiles_with_endpoints(
             http_get_conditional(&file_url, cached_etag, None, timeout, MAX_PROFILE_BYTES);
         if matches!(response, Ok((304, _, _))) {
             if cached_etag.is_some() && valid_cache(base, &rel_path, &remote.files[&rel_path]) {
-                unchanged += 1;
+                unchanged.push((rel_path, unix_now_ms()));
                 continue;
             }
             response = http_get_conditional(&file_url, None, None, timeout, MAX_PROFILE_BYTES);
@@ -784,6 +784,13 @@ pub(crate) fn sync_remote_profiles_with_endpoints(
     }
 
     let remote = commit_remote(base, &remote, true, |current| {
+        for (rel, checked_ms) in &unchanged {
+            if let Some(entry) = current.files.get_mut(rel)
+                && *entry == remote.files[rel]
+            {
+                entry.updated_ms = *checked_ms;
+            }
+        }
         current.last_error.clone_from(&last_file_error);
         Ok(())
     })?;
@@ -791,7 +798,7 @@ pub(crate) fn sync_remote_profiles_with_endpoints(
         repo: remote.repo.clone(),
         git_ref: remote.git_ref.clone(),
         updated,
-        unchanged,
+        unchanged: unchanged.len(),
         failed,
         mappings: remote.mappings.len(),
         cached: remote.files.len(),

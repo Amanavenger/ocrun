@@ -83,10 +83,9 @@ pub(crate) fn load_auto_limit_state(base: &Path) -> AutoLimitSnapshot {
     normalize_auto_limit_snapshot(raw, Some(CtlErrorKind::Unavailable), false)
 }
 
-fn save_auto_limit_state(base: &Path, state: &AutoLimitSnapshot) {
-    if let Ok(bytes) = serde_json::to_vec(state) {
-        let _ = atomic_write(&auto_limit_state_path(base), bytes);
-    }
+fn save_auto_limit_state(base: &Path, state: &AutoLimitSnapshot) -> Result<(), String> {
+    let bytes = serde_json::to_vec(state).map_err(|e| e.to_string())?;
+    atomic_write(&auto_limit_state_path(base), bytes)
 }
 
 fn update_runtime(
@@ -99,7 +98,15 @@ fn update_runtime(
         update(&mut guard);
         guard.clone()
     };
-    save_auto_limit_state(base, &snapshot);
+    if let Err(error) = save_auto_limit_state(base, &snapshot) {
+        let warning = format!("could not save auto-rotate state: {error}");
+        eprintln!("ocrun: {warning}");
+        let mut state = runtime.lock().unwrap_or_else(|e| e.into_inner());
+        state.last_error = Some(match state.last_error.take() {
+            Some(previous) => format!("{previous}; {warning}"),
+            None => warning,
+        });
+    }
 }
 
 /// Strictly matches explicit OpenCode v2 free-quota log lines.
@@ -204,6 +211,15 @@ pub(crate) struct CooldownPolicy {
 }
 
 impl CooldownPolicy {
+    pub(crate) fn restore(snapshot: &mut AutoLimitSnapshot, now: Instant, epoch: i64) -> Self {
+        let policy = Self::from_snapshot(snapshot, now, epoch);
+        snapshot.consecutive_failures = policy.consecutive_failures;
+        snapshot.cooldown_until_ms = policy
+            .next_allowed
+            .map(|until| epoch.saturating_add(until.duration_since(now).as_millis() as i64));
+        policy
+    }
+
     /// Restores persisted backoff state from `auto-rotate.json`. Active cooldowns are clamped to
     /// the maximum failure backoff window. Failure counts are preserved during an active cooldown
     /// or a brief restart right after expiry (`<= max_wait`), and reset to `0` once stale or when
@@ -263,6 +279,42 @@ pub(crate) fn failure_backoff(consecutive_failures: u32) -> Duration {
     Duration::from_secs(AUTO_LIMIT_BACKOFF_SECS[idx])
 }
 
+#[test]
+fn restored_status_matches_eligibility_and_reports_persistence_failures() {
+    let now = Instant::now();
+    let epoch = 1_000_000;
+    for (until, visible, failures) in [
+        (Some(i64::MAX), Some(epoch + 600_000), 3),
+        (Some(epoch - 1), None, 3),
+        (Some(epoch - 600_001), None, 0),
+        (None, None, 0),
+    ] {
+        let mut state = AutoLimitSnapshot {
+            cooldown_until_ms: until,
+            consecutive_failures: 3,
+            ..Default::default()
+        };
+        let policy = CooldownPolicy::restore(&mut state, now, epoch);
+        assert_eq!(state.cooldown_until_ms, visible);
+        assert_eq!(state.consecutive_failures, failures);
+        assert_eq!(policy.consecutive_failures(), failures);
+        assert_eq!(policy.can_trigger(now), visible.is_none());
+    }
+    let base = std::env::temp_dir().join(format!("oc-state-error-{}", std::process::id()));
+    fs::create_dir_all(auto_limit_state_path(&base)).unwrap();
+    let runtime = Arc::new(Mutex::new(AutoLimitSnapshot::default()));
+    update_runtime(&base, &runtime, |s| s.last_error = Some("original".into()));
+    let state = runtime.lock().unwrap();
+    assert!(
+        state
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("original; could not save auto-rotate state")
+    );
+    fs::remove_dir_all(base).unwrap();
+}
+
 #[cfg(unix)]
 fn file_identity(meta: &fs::Metadata) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
@@ -279,34 +331,49 @@ pub(crate) struct LogCursor {
     file_id: Option<(u64, u64)>,
     offset: u64,
     pending: Vec<u8>,
+    boundary: Vec<u8>,
 }
 
 impl LogCursor {
+    const BOUNDARY_BYTES: usize = 64;
+
+    fn snapshot(path: &Path) -> std::io::Result<Self> {
+        let mut file = File::open(path)?;
+        let meta = file.metadata()?;
+        let offset = meta.len();
+        let mut boundary = vec![0; offset.min(Self::BOUNDARY_BYTES as u64) as usize];
+        file.seek(SeekFrom::Start(offset - boundary.len() as u64))?;
+        file.read_exact(&mut boundary)?;
+        Ok(Self {
+            file_id: file_identity(&meta),
+            offset,
+            boundary,
+            pending: Vec::new(),
+        })
+    }
+
     /// Starts at EOF if `path` already exists so historical lines never trigger rotation.
     /// If `path` does not exist yet, waits for creation and reads from byte `0`.
-    pub(crate) fn at_eof(path: &Path) -> Self {
-        match fs::metadata(path) {
-            Ok(meta) => Self {
-                file_id: file_identity(&meta),
-                offset: meta.len(),
-                pending: Vec::new(),
-            },
-            Err(_) => Self::default(),
+    pub(crate) fn at_eof(path: &Path) -> Result<Self, String> {
+        match Self::snapshot(path) {
+            Ok(cursor) => Ok(cursor),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(format!(
+                "could not initialize log cursor at {}: {e}",
+                path.display()
+            )),
         }
     }
 
     /// Reads up to `AUTO_LIMIT_MAX_READ_BYTES` new bytes and returns only complete `\n`-terminated
     /// lines, retaining any trailing partial line for the next poll. Resets to byte `0` on inode
-    /// change or truncation (`len < offset`).
+    /// change, truncation or a changed boundary after truncate-and-regrow.
     pub(crate) fn poll(&mut self, path: &Path) -> Vec<String> {
         self.poll_with_limit(path, AUTO_LIMIT_MAX_READ_BYTES)
     }
 
     pub(crate) fn poll_with_limit(&mut self, path: &Path, max_bytes: usize) -> Vec<String> {
         let Ok(mut file) = File::open(path) else {
-            self.file_id = None;
-            self.offset = 0;
-            self.pending.clear();
             return Vec::new();
         };
         let Ok(meta) = file.metadata() else {
@@ -314,9 +381,21 @@ impl LogCursor {
         };
         let id = file_identity(&meta);
         let len = meta.len();
-        if (self.file_id.is_some() && id != self.file_id) || len < self.offset {
-            self.offset = 0;
-            self.pending.clear();
+        let mut reset = (self.file_id.is_some() && id != self.file_id) || len < self.offset;
+        if !reset && !self.boundary.is_empty() {
+            let mut check = [0; Self::BOUNDARY_BYTES];
+            let check = &mut check[..self.boundary.len()];
+            if file
+                .seek(SeekFrom::Start(self.offset - check.len() as u64))
+                .is_err()
+                || file.read_exact(check).is_err()
+            {
+                return Vec::new();
+            }
+            reset = check != self.boundary.as_slice();
+        }
+        if reset {
+            *self = Self::default();
         }
         self.file_id = id;
         if len == self.offset || max_bytes == 0 {
@@ -331,6 +410,10 @@ impl LogCursor {
             return Vec::new();
         }
         self.offset = self.offset.saturating_add(chunk.len() as u64);
+        self.boundary
+            .extend_from_slice(&chunk[chunk.len().saturating_sub(Self::BOUNDARY_BYTES)..]);
+        self.boundary
+            .drain(..self.boundary.len().saturating_sub(Self::BOUNDARY_BYTES));
         self.pending.extend_from_slice(&chunk);
 
         let Some(last_newline) = self.pending.iter().rposition(|&b| b == b'\n') else {
@@ -353,16 +436,8 @@ impl LogCursor {
     /// Discards buffered bytes and jumps to current EOF so stale errors emitted during an
     /// in-flight rotation cannot immediately trigger another rotation.
     pub(crate) fn advance_to_eof(&mut self, path: &Path) {
-        self.pending.clear();
-        match fs::metadata(path) {
-            Ok(meta) => {
-                self.file_id = file_identity(&meta);
-                self.offset = meta.len();
-            }
-            Err(_) => {
-                self.file_id = None;
-                self.offset = 0;
-            }
+        if let Ok(cursor) = Self::snapshot(path) {
+            *self = cursor;
         }
     }
 }
@@ -372,10 +447,13 @@ pub(crate) fn spawn_auto_limit_watcher(
     ctl_path: PathBuf,
     stop: Arc<StopSignal>,
     runtime: Arc<Mutex<AutoLimitSnapshot>>,
+    policy: CooldownPolicy,
 ) -> Result<thread::JoinHandle<()>, String> {
+    // Snapshot before returning to the caller, which starts OpenCode immediately.
+    let cursor = LogCursor::at_eof(&isolated_log_path(&base))?;
     thread::Builder::new()
         .name("ocrun-auto-limit".into())
-        .spawn(move || run_watcher(base, ctl_path, stop, runtime))
+        .spawn(move || run_watcher(base, ctl_path, stop, runtime, cursor, policy))
         .map_err(|e| format!("could not start auto-rotate log watcher: {e}"))
 }
 
@@ -384,11 +462,10 @@ fn run_watcher(
     ctl_path: PathBuf,
     stop: Arc<StopSignal>,
     runtime: Arc<Mutex<AutoLimitSnapshot>>,
+    mut cursor: LogCursor,
+    mut policy: CooldownPolicy,
 ) {
     let log_path = isolated_log_path(&base);
-    let mut cursor = LogCursor::at_eof(&log_path);
-    let mut policy =
-        CooldownPolicy::from_snapshot(&load_auto_limit_state(&base), Instant::now(), now_ms());
     loop {
         if stop.wait_timeout(AUTO_LIMIT_POLL_INTERVAL) {
             break;

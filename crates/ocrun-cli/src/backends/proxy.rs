@@ -41,11 +41,19 @@ pub(crate) fn rotate_proxy_pool(
     config: &mut Config,
     force_rotation: bool,
 ) -> Result<bool, String> {
+    rotate_proxy_pool_with(base, config, force_rotation, verify_stable_exit)
+}
+
+fn rotate_proxy_pool_with(
+    base: &Path,
+    config: &mut Config,
+    force_rotation: bool,
+    mut verify: impl FnMut(&Config, Duration) -> Result<(StableExit, Arc<Gateway>), StableExitError>,
+) -> Result<bool, String> {
     let pool = ProxyPool::parse(&config.proxy_pool)?;
     let ledger_path = base.join("egress-ledger.json");
     let mut ledger = Ledger::load(&ledger_path);
     let active = config.proxy_active.clone();
-    let now = now_ms();
     let mut old_bucket = None;
     if !active.is_empty() {
         let mut current = config.clone();
@@ -60,6 +68,7 @@ pub(crate) fn rotate_proxy_pool(
             && let Some(bucket) = bucket_key(&trace.ip)
         {
             old_bucket = Some(bucket.clone());
+            let now = now_ms();
             match usage {
                 Usage::Works => ledger.mark_works(&bucket, now),
                 Usage::QuotaLimited => ledger.mark_quota(&bucket, now),
@@ -84,16 +93,16 @@ pub(crate) fn rotate_proxy_pool(
             return true;
         }
         let key = candidate_key(&candidate);
-        if ledger.candidate_cooling(&key, now) {
+        if ledger.candidate_cooling(&key, now_ms()) {
             return false;
         }
         let mut trial = config.clone();
         trial.proxy_active = candidate.clone();
         trial.routing = true;
-        let (stable, gateway) = match verify_stable_exit(&trial, STABLE_TRACE_BUDGET) {
+        let (stable, gateway) = match verify(&trial, STABLE_TRACE_BUDGET) {
             Ok(stable) => stable,
             Err(error) => {
-                cool_candidate_for_stability_error(&mut ledger, &key, now, &error);
+                cool_candidate_for_stability_error(&mut ledger, &key, now_ms(), &error);
                 if let Err(err) = ledger.save(&ledger_path) {
                     ledger_error = Some(err);
                     return true;
@@ -103,7 +112,7 @@ pub(crate) fn rotate_proxy_pool(
         };
         let first = stable.bucket;
         if (force_rotation && old_bucket.as_deref() == Some(first.as_str()))
-            || ledger.bucket_cooling_reason(&first, now).is_some()
+            || ledger.bucket_cooling_reason(&first, now_ms()).is_some()
         {
             return false;
         }
@@ -111,6 +120,7 @@ pub(crate) fn rotate_proxy_pool(
         if remaining_budget(PROBE_TIMEOUT).is_err() {
             return true;
         }
+        let now = now_ms();
         match result {
             Usage::Works => {
                 ledger.mark_candidate_ok(&key);
@@ -146,4 +156,32 @@ pub(crate) fn rotate_proxy_pool(
     config.proxy_active =
         selected.ok_or("no proxy candidate passed the 2-of-3 usage verification")?;
     Ok(true)
+}
+
+#[test]
+fn slow_verification_dates_failures_at_completion_and_rechecks_next_candidate() {
+    let base = std::env::temp_dir().join(format!("ocrun-pool-clock-{}", std::process::id()));
+    let path = base.join("egress-ledger.json");
+    let first = "http://first.test:8080";
+    let second = "http://second.test:8080";
+    let mut config = Config {
+        proxy_pool: format!("{first}\n{second}"),
+        ..Config::default()
+    };
+    let mut ledger = Ledger::default();
+    ledger.cool_candidate(&candidate_key(second), now_ms(), 25);
+    ledger.save(&path).unwrap();
+    let mut failures = Vec::new();
+    let result = rotate_proxy_pool_with(&base, &mut config, false, |trial, _| {
+        thread::sleep(Duration::from_millis(35));
+        failures.push((candidate_key(&trial.proxy_active), now_ms()));
+        Err(StableExitError::TraceFailed("mock timeout".into()))
+    });
+    assert!(result.is_err());
+    assert_eq!(failures.len(), 2);
+    let ledger = Ledger::load(&path);
+    for (key, finished) in failures {
+        assert!(ledger.candidates[&key].last_failure_ms >= finished);
+    }
+    fs::remove_dir_all(base).unwrap();
 }

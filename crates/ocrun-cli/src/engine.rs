@@ -543,6 +543,7 @@ pub(crate) fn run(base: &Path, config: &Config, direct: bool, args: RunArgs) -> 
     };
     let ctl_stop = Arc::new(AtomicBool::new(false));
     let mut initial_auto_limit = load_auto_limit_state(base);
+    let policy = CooldownPolicy::restore(&mut initial_auto_limit, Instant::now(), now_ms());
     initial_auto_limit.enabled = !direct && gateway.is_some() && config.auto_rotate;
     let auto_limit_state = Arc::new(Mutex::new(initial_auto_limit));
     let retired_tunnel_reaper = gateway
@@ -589,6 +590,7 @@ pub(crate) fn run(base: &Path, config: &Config, direct: bool, args: RunArgs) -> 
                 ctl_path.clone(),
                 Arc::clone(&watcher_stop),
                 Arc::clone(&auto_limit_state),
+                policy,
             )?);
         }
         set_proxy_env(&mut cmd, local_proxy(gateway.as_ref()));

@@ -5,16 +5,48 @@ import path from "node:path";
 export function withStateLock<T>(dir: string, edit: () => T): T {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const lock = path.join(dir, ".state.lock");
+  const deadline = performance.now() + 250;
+  const wait = new Int32Array(new SharedArrayBuffer(4));
+  for (;;) {
+    try {
+      fs.mkdirSync(lock, { mode: 0o700 });
+      break;
+    } catch (err: any) {
+      if (err?.code !== "EEXIST") throw err;
+    }
+    if (performance.now() >= deadline) throw new Error("profile state busy; retry shortly");
+    try {
+      const old = fs.lstatSync(lock, { bigint: true });
+      if (old.isDirectory() && Date.now() - Number(old.mtimeMs) > 15_000) {
+        const current = fs.lstatSync(lock, { bigint: true });
+        if (old.dev === current.dev && old.ino === current.ino && old.mtimeNs === current.mtimeNs) {
+          fs.rmdirSync(lock); // Never recursively remove unexpected contents.
+          continue;
+        }
+      }
+    } catch (err: any) {
+      if (err?.code === "ENOENT") continue;
+      throw err;
+    }
+    Atomics.wait(wait, 0, 0, 5);
+  }
+  let fd: number;
   try {
-    fs.mkdirSync(lock, { mode: 0o700 });
-  } catch (err: any) {
-    if (err?.code === "EEXIST") throw new Error("profile state busy; retry shortly");
+    fd = fs.openSync(lock, "r");
+  } catch (err) {
+    fs.rmdirSync(lock);
     throw err;
   }
   try {
     return edit();
   } finally {
-    fs.rmdirSync(lock);
+    try {
+      const held = fs.fstatSync(fd, { bigint: true });
+      const current = fs.lstatSync(lock, { bigint: true, throwIfNoEntry: false });
+      if (current?.ino === held.ino && current.dev === held.dev) fs.rmdirSync(lock);
+    } finally {
+      fs.closeSync(fd);
+    }
   }
 }
 

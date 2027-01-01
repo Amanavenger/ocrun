@@ -397,7 +397,10 @@ fn usque_port_defaults_to_40000_and_zero_uses_the_default() {
         ..Config::default()
     };
     assert_eq!(usque_port(&config), 40000);
-    assert!(default_usque_config_path().ends_with(".local/share/ocrun/usque-config.json"));
+    assert_eq!(
+        default_usque_config_path(),
+        base_dir().unwrap().join("usque-config.json")
+    );
 }
 
 #[test]
@@ -1859,13 +1862,13 @@ fn log_cursor_skips_history_handles_creation_truncation_inode_change_and_partial
     let quota_b = "timestamp=2 level=WARN providerID=opencode message=\"Free usage limit reached\"";
 
     // File does not exist at startup -> reads from byte 0 once created.
-    let mut created_cursor = LogCursor::at_eof(&log);
+    let mut created_cursor = LogCursor::at_eof(&log).unwrap();
     assert!(created_cursor.poll(&log).is_empty());
     fs::write(&log, format!("{quota_a}\n")).unwrap();
     assert_eq!(created_cursor.poll(&log), vec![quota_a.to_owned()]);
 
     // Existing historical lines before startup are skipped (start at EOF).
-    let mut eof_cursor = LogCursor::at_eof(&log);
+    let mut eof_cursor = LogCursor::at_eof(&log).unwrap();
     assert!(eof_cursor.poll(&log).is_empty());
 
     // Partial line without trailing newline waits until completed.
@@ -1873,6 +1876,12 @@ fn log_cursor_skips_history_handles_creation_truncation_inode_change_and_partial
     write!(file, "{quota_a}").unwrap();
     file.flush().unwrap();
     assert!(eof_cursor.poll(&log).is_empty());
+    // A transient open failure must not replay history or discard a pending line.
+    let moved = log.with_extension("away");
+    fs::rename(&log, &moved).unwrap();
+    assert!(eof_cursor.poll(&log).is_empty());
+    eof_cursor.advance_to_eof(&log);
+    fs::rename(&moved, &log).unwrap();
     writeln!(file).unwrap();
     file.flush().unwrap();
     assert_eq!(eof_cursor.poll(&log), vec![quota_a.to_owned()]);
@@ -1896,6 +1905,9 @@ fn log_cursor_skips_history_handles_creation_truncation_inode_change_and_partial
     // Truncation (len < offset) resets offset to 0.
     fs::write(&log, format!("{quota_b}\n")).unwrap();
     assert_eq!(eof_cursor.poll(&log), vec![quota_b.to_owned()]);
+    // Same inode, already longer than the previous offset at the next poll.
+    fs::write(&log, format!("{quota_a}\n{quota_b}\n")).unwrap();
+    assert_eq!(eof_cursor.poll(&log), [quota_a, quota_b]);
 
     // Inode replacement (rename new file over log, even if longer than previous offset) resets to 0.
     let replacement = log.with_extension("log.new");
@@ -2055,11 +2067,11 @@ fn auto_limit_watcher_coalesces_burst_and_exits_quickly_when_stopped() {
         socket.clone(),
         Arc::clone(&stop),
         Arc::clone(&runtime),
+        CooldownPolicy::default(),
     )
     .unwrap();
 
-    // Wait briefly so watcher starts at EOF, then append a burst of 3 quota lines.
-    thread::sleep(Duration::from_millis(150));
+    // The initial cursor is ready before the caller writes its first startup lines.
     let mut file = fs::OpenOptions::new().append(true).open(&log).unwrap();
     writeln!(file, "{quota_line}\n{quota_line}\n{quota_line}").unwrap();
     file.flush().unwrap();
@@ -2207,6 +2219,7 @@ fn auto_limit_normalizes_and_records_interrupted_rotating_state() {
         socket.clone(),
         Arc::clone(&stop),
         Arc::clone(&runtime),
+        CooldownPolicy::default(),
     )
     .unwrap();
 
@@ -2632,12 +2645,15 @@ fn auto_limit_restores_persisted_cooldown_and_backoff_across_restarts() {
     let log = isolated_log_path(&base);
     fs::write(&log, "").unwrap();
     let stop = Arc::new(StopSignal::new());
-    let runtime = Arc::new(Mutex::new(persisted));
+    let mut snapshot = load_auto_limit_state(&base);
+    let policy = CooldownPolicy::restore(&mut snapshot, Instant::now(), now_ms());
+    let runtime = Arc::new(Mutex::new(snapshot));
     let handle = spawn_auto_limit_watcher(
         base.clone(),
         socket.clone(),
         Arc::clone(&stop),
         Arc::clone(&runtime),
+        policy,
     )
     .unwrap();
 
@@ -4325,6 +4341,10 @@ fn profile_remote_sync_manifest_etag_update_error_and_precedence() {
     let r2 = sync_remote_profiles_with_endpoints(&base, &endpoints, Duration::from_secs(5), false)
         .unwrap();
     assert_eq!((r2.updated, r2.unchanged, r2.failed), (0, 1, 0));
+    assert!(
+        load_profile_state(&base).remote.unwrap().files["prompts/Model One.md"].updated_ms
+            > cached_meta.updated_ms
+    );
     assert_eq!(
         fs::metadata(&cached_path).unwrap().modified().unwrap(),
         mtime_v1

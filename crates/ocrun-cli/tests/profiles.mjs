@@ -9,6 +9,7 @@ import test from "node:test";
 const source = (name) => fs.readFileSync(new URL(`../plugins/ocrun-profiles/${name}`, import.meta.url), "utf8");
 const moduleUrl = (text) => `data:text/javascript;base64,${Buffer.from(stripTypeScriptTypes(text)).toString("base64")}`;
 const shared = moduleUrl(source("state.ts"));
+const { withStateLock } = await import(shared);
 const load = (text) => import(moduleUrl(text.replace("./state.ts", shared)));
 const server = await load(source("index.ts")
   .replace('import { Plugin } from "@opencode/plugin";', "const Plugin = { define: x => x };") +
@@ -23,27 +24,34 @@ function fixture(t) {
   const save = (state) => fs.writeFileSync(file, JSON.stringify(state));
   const read = () => server.readState(dir).state;
   const original = globalThis.fetch;
+  const previous = process.env.OCRUN_PROFILES_DIR;
+  process.env.OCRUN_PROFILES_DIR = dir;
   globalThis.fetch = async () => { throw new Error("unexpected network request"); };
   t.after(() => {
     globalThis.fetch = original;
+    if (previous === undefined) delete process.env.OCRUN_PROFILES_DIR;
+    else process.env.OCRUN_PROFILES_DIR = previous;
     fs.rmSync(dir, { recursive: true, force: true });
   });
   return { dir, file, save, read };
 }
 
-test("server commands and TUI toggles distinguish missing, malformed, and unreadable state", async (t) => {
-  const { dir, file } = fixture(t);
-  const previous = process.env.OCRUN_PROFILES_DIR;
-  process.env.OCRUN_PROFILES_DIR = dir;
-  t.after(() => {
-    if (previous === undefined) delete process.env.OCRUN_PROFILES_DIR;
-    else process.env.OCRUN_PROFILES_DIR = previous;
-  });
-  let command;
+async function plugin() {
+  let command, context;
   await server.default.setup({
-    session: { hook() {}, synthetic() {} },
+    session: { hook(_, callback) { context = callback; }, synthetic() {} },
     command: { transform(cb) { cb({ add(spec) { command = spec.execute; } }); } },
   });
+  return { command, async inject(id) {
+    const system = [];
+    await context({ model: { providerID: "p", id }, system });
+    return system.map(item => item.text);
+  } };
+}
+
+test("server commands and TUI toggles distinguish missing, malformed, and unreadable state", async (t) => {
+  const { dir, file } = fixture(t);
+  const { command } = await plugin();
   assert.equal(tui.toggleStateAtomic(dir), true);
   for (const body of ["{", "[]", '{"mappings":[]}', '{"remote":{"repo":"a/b","pins":[]}}']) {
     fs.writeFileSync(file, body);
@@ -58,6 +66,89 @@ test("server commands and TUI toggles distinguish missing, malformed, and unread
   assert.throws(() => tui.toggleStateAtomic(dir));
   await command({ prompt: { text: "on" } });
   assert.ok(fs.statSync(file).isDirectory());
+});
+
+test("state lock waits briefly for contention, reclaims stale directories and respects a new owner", (t) => {
+  const { dir, file } = fixture(t);
+  const lock = path.join(dir, ".state.lock");
+  fs.mkdirSync(lock);
+  const start = performance.now();
+  assert.throws(() => tui.toggleStateAtomic(dir), /busy/);
+  const elapsed = performance.now() - start;
+  assert.ok(elapsed >= 200 && elapsed < 1000, `${elapsed} ms`);
+  assert.ok(!fs.existsSync(file));
+  const old = new Date(Date.now() - 16_000);
+  fs.utimesSync(lock, old, old);
+  assert.equal(tui.toggleStateAtomic(dir), true);
+  assert.ok(!fs.existsSync(lock));
+  withStateLock(dir, () => {
+    fs.rmdirSync(lock);
+    fs.mkdirSync(lock);
+  });
+  assert.ok(fs.existsSync(lock));
+  // Simulate another process releasing a fresh lock during the first retry.
+  const wait = t.mock.method(Atomics, "wait", () => fs.rmdirSync(lock));
+  assert.equal(tui.toggleStateAtomic(dir), false);
+  assert.equal(wait.mock.callCount(), 1);
+});
+
+test("cached models refresh independently of the index and coalesce only identical files", async (t) => {
+  const { dir, save, read } = fixture(t);
+  const { inject } = await plugin();
+  const files = {};
+  fs.mkdirSync(path.join(dir, "remote"));
+  for (const id of ["x", "y", "z"]) {
+    const localName = server.remoteLocalName(`${id}.md`);
+    fs.writeFileSync(path.join(dir, "remote", `${localName}.md`), id);
+    files[`${id}.md`] = { localName, sizeBytes: 1, etag: id, updatedMs: id === "z" ? Date.now() : 1 };
+  }
+  const mappings = { x: "x.md", y: "y.md", z: "z.md" };
+  save({ enabled: true, remote: { repo: "a/b", mappings, files, lastSyncMs: Date.now() } });
+  const calls = [];
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  globalThis.fetch = async (url) => {
+    calls.push(path.basename(url));
+    await pending;
+    return new Response(null, { status: 304 });
+  };
+  assert.deepEqual(await Promise.all(["x", "x", "y", "z"].map(inject)), [["x"], ["x"], ["y"], ["z"]]);
+  assert.deepEqual(calls, ["x.md", "y.md"]);
+  release();
+  await new Promise(setImmediate);
+  assert.ok(read().remote.files["x.md"].updatedMs > 1);
+  assert.ok(read().remote.files["y.md"].updatedMs > 1);
+  await inject("x");
+  assert.equal(calls.length, 2);
+
+  // An expired index is shared, and a fresh file needs no revalidation.
+  save({ enabled: true, remote: { ...read().remote, lastSyncMs: 1 } });
+  globalThis.fetch = async (url) => {
+    calls.push(path.basename(url));
+    return new Response(JSON.stringify(mappings));
+  };
+  await Promise.all(["x", "y"].map(inject));
+  await new Promise(setImmediate);
+  assert.deepEqual(calls.slice(2), ["manifest.json"]);
+});
+
+test("the four-second context deadline prevents both tree fallback and file requests", async (t) => {
+  const { save } = fixture(t);
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  for (const status of [404, 200]) {
+    const { inject } = await plugin();
+    const mappings = { x: "x.md" };
+    save({ enabled: true, remote: { repo: "a/b", mappings } });
+    const calls = [];
+    globalThis.fetch = async (url) => {
+      calls.push(path.basename(url));
+      now += 4000;
+      return new Response(JSON.stringify(mappings), { status });
+    };
+    assert.deepEqual(await inject("x"), []);
+    assert.deepEqual(calls, ["manifest.json"]);
+  }
 });
 
 test("incomplete indexes and stale downloads cannot remove or replace current profiles", async (t) => {
