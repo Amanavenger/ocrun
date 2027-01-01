@@ -244,19 +244,11 @@ pub(crate) fn spawn_retired_tunnel_reaper(
 }
 
 pub(crate) fn shutdown_managed_tunnels(managed_tunnels: &Arc<Mutex<ManagedTunnelState>>) {
-    let deadline = Instant::now() + Duration::from_millis(500);
-    loop {
-        if let Ok(mut guard) = managed_tunnels.try_lock() {
-            let processes = guard.drain_all();
-            drop(guard);
-            drop(processes);
-            return;
-        }
-        if Instant::now() >= deadline {
-            return;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
+    let processes = managed_tunnels
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .drain_all();
+    drop(processes);
 }
 pub(crate) fn free_loopback_port() -> Result<u16, String> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -1011,14 +1003,6 @@ pub(crate) fn take_wireproxy_tunnels(state: &mut ManagedTunnelState) -> Vec<Mana
     }
     state.retired = keep;
     stopped
-}
-
-pub(crate) fn stop_active_wireproxy_tunnels(managed: &Arc<Mutex<ManagedTunnelState>>) {
-    let stopped = managed
-        .lock()
-        .map(|mut guard| take_wireproxy_tunnels(&mut guard))
-        .unwrap_or_default();
-    drop(stopped);
 }
 
 pub(crate) fn swap_live_wireproxy_route(

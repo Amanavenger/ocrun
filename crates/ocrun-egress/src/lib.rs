@@ -4,5 +4,6 @@ pub mod gateway;
 pub mod ledger;
 pub mod pool;
 pub mod proxy;
+pub mod storage;
 pub mod tor;
 pub mod wireguard;

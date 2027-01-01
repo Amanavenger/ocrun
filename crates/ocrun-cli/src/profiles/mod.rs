@@ -237,60 +237,77 @@ fn remove_remote_dir(base: &Path) -> Result<(), String> {
     }
 }
 
-pub(crate) fn load_profile_state(base: &Path) -> ProfileState {
-    let Ok(bytes) = fs::read(profiles_state_path(base)) else {
-        return ProfileState::default();
-    };
-    let Ok(mut state) = serde_json::from_slice::<ProfileState>(&bytes) else {
-        return ProfileState::default();
-    };
-    let mut cleaned = BTreeMap::new();
-    for (prefix, name) in state.mappings {
-        if let Ok(valid_prefix) = validate_model_prefix(&prefix)
-            && validate_profile_name(&name).is_ok()
-        {
-            cleaned.insert(valid_prefix, name);
+// Shared with the server and TUI plugins. Never hold this across network I/O.
+struct ProfileLock(PathBuf);
+
+impl Drop for ProfileLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
+fn locked_state(base: &Path) -> Result<(ProfileLock, ProfileState), String> {
+    let dir = profiles_dir(base);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    set_private_dir(&dir);
+    let path = dir.join(".state.lock");
+    for _ in 0..100 {
+        match fs::create_dir(&path) {
+            Ok(()) => {
+                let lock = ProfileLock(path);
+                return Ok((lock, read_profile_state(base)?));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(e) => return Err(format!("could not lock profile state: {e}")),
         }
     }
-    state.mappings = cleaned;
-    if let Some(mut remote) = state.remote.take()
-        && let Ok(repo) = normalize_github_repo(&remote.repo)
+    Err(format!("profile state busy: {}", path.display()))
+}
+
+fn read_profile_state(base: &Path) -> Result<ProfileState, String> {
+    let bytes = match fs::read(profiles_state_path(base)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ProfileState::default()),
+        Err(e) => return Err(format!("could not read profile state: {e}")),
+    };
+    let value: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|e| format!("invalid profile state: {e}"))?;
+    if !value.is_object()
+        || value
+            .get("remote")
+            .is_some_and(|v| !v.is_null() && !v.is_object())
     {
-        remote.repo = repo;
-        if validate_git_ref(&remote.git_ref).is_err() {
-            remote.git_ref = DEFAULT_REMOTE_REF.to_owned();
-        }
-        if validate_repo_rel_path(&remote.manifest_path, false).is_err() {
-            remote.manifest_path = DEFAULT_REMOTE_MANIFEST.to_owned();
-        }
-        if remote.index_kind != "manifest" && remote.index_kind != "tree" {
-            remote.index_kind.clear();
-        }
-        remote.mappings = remote
-            .mappings
-            .into_iter()
-            .filter_map(|(prefix, rel)| {
-                let prefix = validate_model_prefix(&prefix).ok()?;
-                let rel = validate_repo_rel_path(&rel, true).ok()?;
-                Some((prefix, rel))
-            })
-            .collect();
-        remote.pins = remote
-            .pins
-            .into_iter()
-            .filter_map(|(prefix, rel)| {
-                let prefix = validate_model_prefix(&prefix).ok()?;
-                let rel = validate_repo_rel_path(&rel, true).ok()?;
-                Some((prefix, rel))
-            })
-            .collect();
-        remote.files.retain(|rel, entry| {
-            validate_repo_rel_path(rel, true).is_ok()
-                && validate_profile_name(&entry.local_name).is_ok()
-        });
-        state.remote = Some(remote);
+        return Err("invalid profile state".into());
     }
-    state
+    let mut state: ProfileState =
+        serde_json::from_value(value).map_err(|e| format!("invalid profile state: {e}"))?;
+    for (prefix, name) in &state.mappings {
+        validate_model_prefix(prefix)?;
+        validate_profile_name(name)?;
+    }
+    if let Some(remote) = state.remote.as_mut() {
+        remote.repo = normalize_github_repo(&remote.repo)?;
+        validate_git_ref(&remote.git_ref)?;
+        validate_repo_rel_path(&remote.manifest_path, false)?;
+        if !matches!(remote.index_kind.as_str(), "" | "manifest" | "tree") {
+            return Err("invalid profile index kind".into());
+        }
+        for (prefix, rel) in remote.mappings.iter().chain(&remote.pins) {
+            validate_model_prefix(prefix)?;
+            validate_repo_rel_path(rel, true)?;
+        }
+        for (rel, entry) in &remote.files {
+            validate_repo_rel_path(rel, true)?;
+            validate_profile_name(&entry.local_name)?;
+        }
+    }
+    Ok(state)
+}
+
+pub(crate) fn load_profile_state(base: &Path) -> ProfileState {
+    read_profile_state(base).unwrap_or_default()
 }
 
 pub(crate) fn save_profile_state(base: &Path, state: &ProfileState) -> Result<(), String> {
@@ -300,7 +317,7 @@ pub(crate) fn save_profile_state(base: &Path, state: &ProfileState) -> Result<()
 }
 
 pub(crate) fn set_profiles_enabled(base: &Path, enabled: bool) -> Result<ProfileState, String> {
-    let mut state = load_profile_state(base);
+    let (_lock, mut state) = locked_state(base)?;
     state.enabled = enabled;
     save_profile_state(base, &state)?;
     Ok(state)
@@ -351,8 +368,8 @@ pub(crate) fn set_profile_mapping(
         ));
     }
     let dest = profile_file_path(base, name);
+    let (_lock, mut state) = locked_state(base)?;
     write_private_file_atomic(&dest, &bytes)?;
-    let mut state = load_profile_state(base);
     let previous = state.mappings.insert(prefix.clone(), name.to_owned());
     save_profile_state(base, &state)?;
     if let Some(old_name) = previous
@@ -365,7 +382,7 @@ pub(crate) fn set_profile_mapping(
 
 pub(crate) fn unset_profile_mapping(base: &Path, raw_prefix: &str) -> Result<String, String> {
     let prefix = validate_model_prefix(raw_prefix)?;
-    let mut state = load_profile_state(base);
+    let (_lock, mut state) = locked_state(base)?;
     let Some(removed_name) = state.mappings.remove(&prefix) else {
         return Err(format!("no profile mapping found for prefix '{prefix}'"));
     };
@@ -375,6 +392,8 @@ pub(crate) fn unset_profile_mapping(base: &Path, raw_prefix: &str) -> Result<Str
 }
 
 pub(crate) fn clear_profiles(base: &Path) -> Result<usize, String> {
+    let (_lock, _) = locked_state(base)?;
+    save_profile_state(base, &ProfileState::default())?;
     let dir = profiles_dir(base);
     let mut removed = 0usize;
     if dir.is_dir() {
@@ -397,8 +416,6 @@ pub(crate) fn clear_profiles(base: &Path) -> Result<usize, String> {
             }
         }
     }
-    let state = ProfileState::default();
-    save_profile_state(base, &state)?;
     remove_remote_dir(base)?;
     Ok(removed)
 }
@@ -443,13 +460,17 @@ fn sync_file_if_changed(target: &Path, desired: &[u8]) -> Result<bool, String> {
 /// disk so `ocrun run` never triggers unnecessary plugin reloads. Returns `true` if any file was
 /// written.
 pub(crate) fn sync_profile_plugin(base: &Path) -> Result<bool, String> {
+    let shared_written = sync_file_if_changed(
+        &profile_plugin_path(base).with_file_name("state.ts"),
+        include_bytes!("../../plugins/ocrun-profiles/state.ts"),
+    )?;
     let server_written =
         sync_file_if_changed(&profile_plugin_path(base), PROFILE_PLUGIN_SOURCE.as_bytes())?;
     let tui_written = sync_file_if_changed(
         &profile_tui_plugin_path(base),
         PROFILE_TUI_PLUGIN_SOURCE.as_bytes(),
     )?;
-    Ok(server_written || tui_written)
+    Ok(shared_written || server_written || tui_written)
 }
 
 pub(crate) fn format_profiles_summary(base: &Path) -> String {

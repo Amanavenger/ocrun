@@ -542,6 +542,154 @@ fn stop_isolated_engine_never_targets_external_service_on_default_port() {
 
 #[cfg(unix)]
 #[test]
+fn concurrent_config_edits_and_rotation_preserve_persistent_policy() {
+    let home = OpenCodeContractProfile::new();
+    let base = &home.base;
+    let before = Config {
+        backend: Backend::Ssh,
+        routing: true,
+        ssh_targets: vec!["a".into(), "b".into()],
+        ssh_active: "a".into(),
+        ..Config::default()
+    };
+    save_config(base, &before).unwrap();
+    let mut session = before.clone();
+    session.ssh_active = "b".into();
+    session.auto_rotate = true;
+    session.ssh_port = 41234;
+    session.wireproxy_port = 41235;
+    session.usque_port = 41236;
+    thread::scope(|s| {
+        for n in 0..8 {
+            s.spawn(move || {
+                update_config(base, |c| {
+                    c.direct_bypass.push(format!("{n}.example"));
+                    c.backend = Backend::Tor;
+                    c.routing = false;
+                    c.route_scope = RouteScope::All;
+                    c.probe_model = "changed".into();
+                    c.failover_order = vec![FailoverTarget::Ssh];
+                    Ok(())
+                })
+                .unwrap()
+            });
+        }
+        s.spawn(|| persist_rotation(base, &before, &session).unwrap());
+    });
+    let saved = load_config(base).unwrap();
+    assert_eq!(saved.direct_bypass.len(), 8);
+    assert_eq!(saved.backend, Backend::Tor);
+    assert!(!saved.routing && !saved.auto_rotate);
+    assert_eq!(saved.route_scope, RouteScope::All);
+    assert_eq!(saved.probe_model, "changed");
+    assert_eq!(saved.failover_order, [FailoverTarget::Ssh]);
+    assert_eq!(saved.ssh_active, "b");
+    assert_eq!(
+        (saved.ssh_port, saved.wireproxy_port, saved.usque_port),
+        (0, 0, before.usque_port)
+    );
+    update_config(base, |c| {
+        c.ssh_targets.clear();
+        c.ssh_active.clear();
+        Ok(())
+    })
+    .unwrap();
+    persist_rotation(base, &before, &session).unwrap();
+    assert!(load_config(base).unwrap().ssh_active.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn control_owner_is_exclusive_even_without_a_listener_and_cleans_only_its_socket() {
+    let home = OpenCodeContractProfile::new();
+    let socket = home.base.join("ctl.sock");
+    let direct = claim_session(&socket).unwrap();
+    assert!(claim_session(&socket).is_err());
+    assert!(bind_control_listener(&socket).is_err());
+    drop(direct);
+    let listener = bind_control_listener(&socket).unwrap();
+    assert!(claim_session(&socket).is_err());
+    fs::remove_file(&socket).unwrap();
+    let replacement = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    drop(listener);
+    assert!(socket.exists());
+    drop(replacement);
+    drop(bind_control_listener(&socket).unwrap());
+    assert!(!socket.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn stalled_or_oversized_control_clients_and_failed_swaps_leave_session_usable() {
+    use std::os::unix::net::UnixStream;
+    let home = OpenCodeContractProfile::new();
+    let socket = home.base.join("ctl.sock");
+    let stop = Arc::new(AtomicBool::new(false));
+    let config = Config {
+        backend: Backend::Wireguard,
+        ..Config::default()
+    };
+    let worker = start_control_with_listener(
+        home.base.clone(),
+        socket.clone(),
+        stop.clone(),
+        Some(Arc::new(Gateway::start().unwrap())),
+        config,
+        Some(FailoverTarget::Direct),
+        Arc::new(Mutex::new(ManagedTunnelState::default())),
+        Arc::new(Mutex::new(AutoLimitSnapshot::default())),
+        bind_control_listener(&socket).unwrap(),
+    )
+    .unwrap();
+    let mut stalled = UnixStream::connect(&socket).unwrap();
+    stalled.write_all(b"{").unwrap();
+    assert!(
+        live_status(&socket, Duration::from_millis(60))
+            .unwrap_err()
+            .contains("busy")
+    );
+    let mut large = UnixStream::connect(&socket).unwrap();
+    let _ = large.write_all(&vec![b' '; 65537]);
+    let _ = large.write_all(b"{\"method\":\"set_scope\",\"routeScope\":\"all\"}\n");
+    for method in ["swap", "rotate"] {
+        let response = ctl_request_with_timeout(&socket, json!({"method":method,"config":{"backend":"proxy","routing":true},"upstream":"invalid://host"}), Duration::from_secs(3)).unwrap();
+        assert_eq!(response["ok"], false);
+    }
+    let status = live_status(&socket, Duration::from_secs(1))
+        .unwrap()
+        .unwrap();
+    assert_eq!(status["backend"], "wireguard");
+    assert_eq!(status["routing"], false);
+    assert_eq!(status["activeFailover"], "direct");
+    assert_ne!(status["routeScope"], "all");
+    stop.store(true, Ordering::Release);
+    worker.join().unwrap();
+    assert!(
+        live_status(&socket, Duration::from_millis(60))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn shutdown_waits_for_managed_owner_and_reaps_child() {
+    let child = Command::new("sleep").arg("30").spawn().unwrap();
+    let pid = child.id();
+    let state = Arc::new(Mutex::new(ManagedTunnelState::new(Some(
+        ManagedTunnel::Usque(ManagedUsque { child, port: 12345 }),
+    ))));
+    let guard = state.lock().unwrap();
+    let owner = state.clone();
+    let worker = thread::spawn(move || shutdown_managed_tunnels(&owner));
+    thread::sleep(Duration::from_millis(550));
+    drop(guard);
+    worker.join().unwrap();
+    assert!(!is_process_alive(pid));
+}
+
+#[cfg(unix)]
+#[test]
 fn second_run_refuses_live_control_owner_before_stopping_or_touching_service_file() {
     use std::os::unix::net::UnixListener;
 
@@ -3209,6 +3357,11 @@ fn wireproxy_wrapper_ini_argv_and_drop_cleanup() {
     let child = Command::new("sleep").arg("30").spawn().unwrap();
     let pid = child.id();
     let proc = ManagedWireproxy {
+        profile: WireproxyProfile {
+            name: "test".into(),
+            path: canonical.clone(),
+            endpoint: None,
+        },
         child,
         port: 45123,
         runtime_dir: runtime_dir.clone(),
@@ -3263,6 +3416,7 @@ fn wireproxy_rotation_single_session_and_failover() {
         let pid = child.id();
         (
             ManagedWireproxy {
+                profile: p_b.clone(),
                 child,
                 port,
                 runtime_dir: dir,
@@ -3300,6 +3454,41 @@ fn wireproxy_rotation_single_session_and_failover() {
     assert!(is_process_alive(wp4_pid));
     drop(state);
     assert!(!is_process_alive(wp4_pid));
+
+    let rollback_gateway = Arc::new(Gateway::start().unwrap());
+    let (old, old_pid) = make_wp(45206, "old");
+    rollback_gateway.set_upstream(socks_upstream(old.port));
+    let owner = Arc::new(Mutex::new(ManagedTunnelState::new(Some(
+        ManagedTunnel::Wireproxy(old),
+    ))));
+    let rejected = replace_wireproxy::<()>(
+        true,
+        Some(&rollback_gateway),
+        Some(&owner),
+        || {
+            assert!(!is_process_alive(old_pid));
+            assert!(rollback_gateway.upstream_redacted().is_none());
+            Ok(None)
+        },
+        |profile, port| {
+            assert_eq!(profile, &p_b);
+            assert_eq!(port, 45206);
+            Ok(make_wp(port, "restored").0)
+        },
+    );
+    assert_eq!(rejected, Ok(None));
+    assert!(rollback_gateway.upstream_redacted().is_some());
+    assert!(owner.lock().unwrap().active.as_mut().unwrap().is_alive());
+    let failed = replace_wireproxy::<()>(
+        true,
+        Some(&rollback_gateway),
+        Some(&owner),
+        || Err("replacement failed".into()),
+        |_, _| Err("profile missing".into()),
+    );
+    assert!(failed.unwrap_err().contains("route unavailable"));
+    assert!(rollback_gateway.upstream_redacted().is_none());
+    assert!(owner.lock().unwrap().active.is_none());
 
     // Single-session mode does NOT kill a non-wireproxy tunnel (e.g., usque) prematurely.
     let usque_child = Command::new("sleep").arg("30").spawn().unwrap();
@@ -3418,6 +3607,13 @@ fn profiles_state_validation_permissions_sync_matching_and_status() {
     fs::create_dir_all(profiles_dir(&base)).unwrap();
     fs::write(profiles_state_path(&base), "{broken-json").unwrap();
     assert_eq!(load_profile_state(&base), ProfileState::default());
+    assert!(set_profiles_enabled(&base, true).is_err());
+    assert!(clear_profiles(&base).is_err());
+    assert_eq!(
+        fs::read_to_string(profiles_state_path(&base)).unwrap(),
+        "{broken-json"
+    );
+    fs::remove_file(profiles_state_path(&base)).unwrap();
 
     // Atomic on/off toggle round-trip.
     let on = set_profiles_enabled(&base, true).unwrap();
@@ -4148,6 +4344,24 @@ fn profile_remote_sync_manifest_etag_update_error_and_precedence() {
     }
 
     // 3. Updated remote file (200 OK with new ETag) replaces cached file atomically.
+    for damaged in [
+        vec![b' '; cached_meta.size_bytes],
+        vec![0xff; cached_meta.size_bytes],
+        vec![b'a'; MAX_PROFILE_BYTES + 1],
+    ] {
+        fs::write(&cached_path, damaged).unwrap();
+        seen.lock().unwrap().clear();
+        let repaired =
+            sync_remote_profiles_with_endpoints(&base, &endpoints, Duration::from_secs(5), false)
+                .unwrap();
+        assert_eq!(repaired.updated, 1);
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|(p, etag)| p == file_path_raw && etag.is_none())
+        );
+    }
     {
         let mut map = routes.lock().unwrap();
         let f = map.get_mut(file_path_raw).unwrap();
@@ -4623,6 +4837,7 @@ fn direct_bypass_config_cli_status_and_live_ctl_hot_update() {
         });
 
         let mut cfg = Config::default();
+        save_config(&base, &cfg).unwrap();
         let short = Duration::from_millis(120);
         let msg = apply_bypass_command(
             &base,

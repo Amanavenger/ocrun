@@ -52,11 +52,14 @@ pub(crate) fn apply_bypass_command(
     match command {
         BypassCommand::Add { pattern } => {
             let normalized = ocrun_egress::bypass::normalize_bypass_pattern(&pattern)?;
-            let mut list = config.direct_bypass.clone();
-            list.push(normalized.clone());
-            let bypass = ocrun_egress::bypass::BypassList::from_patterns(list)?;
-            config.direct_bypass = bypass.patterns().to_vec();
-            save_config(base, config)?;
+            config.direct_bypass = update_config(base, |saved| {
+                saved.direct_bypass.push(normalized.clone());
+                let bypass = ocrun_egress::bypass::BypassList::from_patterns(std::mem::take(
+                    &mut saved.direct_bypass,
+                ))?;
+                saved.direct_bypass = bypass.patterns().to_vec();
+                Ok(saved.direct_bypass.clone())
+            })?;
             Ok(
                 match push_live_bypass_with_timeout(base, &config.direct_bypass, timeout)? {
                     LiveBypassSync::Applied => {
@@ -71,10 +74,12 @@ pub(crate) fn apply_bypass_command(
         }
         BypassCommand::Remove { pattern } => {
             let normalized = ocrun_egress::bypass::normalize_bypass_pattern(&pattern)?;
-            let before = config.direct_bypass.len();
-            config.direct_bypass.retain(|entry| entry != &normalized);
-            let removed = config.direct_bypass.len() != before;
-            save_config(base, config)?;
+            let removed = update_config(base, |saved| {
+                let before = saved.direct_bypass.len();
+                saved.direct_bypass.retain(|entry| entry != &normalized);
+                config.direct_bypass.clone_from(&saved.direct_bypass);
+                Ok(saved.direct_bypass.len() != before)
+            })?;
             let sync = push_live_bypass_with_timeout(base, &config.direct_bypass, timeout)?;
             if !removed {
                 return Ok(format!("direct bypass not found: {normalized}"));
@@ -91,7 +96,10 @@ pub(crate) fn apply_bypass_command(
         }
         BypassCommand::Clear => {
             config.direct_bypass.clear();
-            save_config(base, config)?;
+            update_config(base, |saved| {
+                saved.direct_bypass.clear();
+                Ok(())
+            })?;
             Ok(
                 match push_live_bypass_with_timeout(base, &config.direct_bypass, timeout)? {
                     LiveBypassSync::Applied => "direct bypass cleared (applied live)".to_owned(),
@@ -162,10 +170,11 @@ fn main() {
 fn execute(cli: Cli) -> Result<(), String> {
     let base = base_dir()?;
     ensure_dirs(&base)?;
-    let mut config = load_config(&base)?;
-    if !config_path(&base).exists() {
-        save_config(&base, &config)?;
-    }
+    let mut config = if config_path(&base).exists() {
+        load_config(&base)?
+    } else {
+        update_config(&base, |saved| Ok(saved.clone()))?
+    };
     let direct = cli.direct;
     match cli
         .command
@@ -186,9 +195,11 @@ fn execute(cli: Cli) -> Result<(), String> {
         Commands::Status { json } => status(&base, &config, json),
         Commands::Probe { model, set_model } => {
             if let Some(model) = set_model {
-                config.probe_model = model;
-                save_config(&base, &config)?;
-                println!("probe model saved: {}", config.probe_model);
+                update_config(&base, |saved| {
+                    saved.probe_model = model.clone();
+                    Ok(())
+                })?;
+                println!("probe model saved: {model}");
                 return Ok(());
             }
             let report = probe_with_model_report(&base, &config, model.as_deref())?;
@@ -235,8 +246,10 @@ fn execute(cli: Cli) -> Result<(), String> {
             verbose,
         } => bench_command(&base, &config, models, all_free, timeout, json, verbose),
         Commands::Backend { backend } => {
-            config.backend = backend;
-            save_config(&base, &config)?;
+            update_config(&base, |saved| {
+                saved.backend = backend;
+                Ok(())
+            })?;
             println!("backend: {backend}");
             Ok(())
         }
@@ -244,8 +257,10 @@ fn execute(cli: Cli) -> Result<(), String> {
             RoutingCommand::On => routing(&base, &mut config, RoutingMode::On),
             RoutingCommand::Off => routing(&base, &mut config, RoutingMode::Off),
             RoutingCommand::Scope { scope } => {
-                config.route_scope = scope;
-                save_config(&base, &config)?;
+                update_config(&base, |saved| {
+                    saved.route_scope = scope;
+                    Ok(())
+                })?;
                 let sync = push_live_policy(
                     &base,
                     json!({"method":"set_scope","routeScope":scope}),
@@ -260,7 +275,10 @@ fn execute(cli: Cli) -> Result<(), String> {
         },
         Commands::AutoRotate { mode } => {
             config.auto_rotate = matches!(mode, RoutingMode::On);
-            save_config(&base, &config)?;
+            update_config(&base, |saved| {
+                saved.auto_rotate = config.auto_rotate;
+                Ok(())
+            })?;
             println!(
                 "auto-rotate: {}",
                 if config.auto_rotate { "on" } else { "off" }
@@ -277,13 +295,15 @@ fn execute(cli: Cli) -> Result<(), String> {
                 url_or_file
             };
             let pool = ProxyPool::parse(&data)?;
-            config.proxy_pool = data.trim().to_owned();
-            config.proxy_active = pool.initial(
-                Some(&config.proxy_active),
-                &ocrun_egress::pool::new_session_token(),
-            );
-            config.backend = Backend::Proxy;
-            save_config(&base, &config)?;
+            update_config(&base, |config| {
+                config.proxy_pool = data.trim().to_owned();
+                config.proxy_active = pool.initial(
+                    Some(&config.proxy_active),
+                    &ocrun_egress::pool::new_session_token(),
+                );
+                config.backend = Backend::Proxy;
+                Ok(())
+            })?;
             println!(
                 "proxy pool saved ({} candidate{})",
                 pool.len(),
@@ -293,8 +313,8 @@ fn execute(cli: Cli) -> Result<(), String> {
         }
         Commands::Ssh { command } => match command {
             SshCommand::Set { hosts } => {
-                let (targets, next_active) = apply_ssh_set(&mut config, &hosts)?;
-                save_config(&base, &config)?;
+                let (targets, next_active) =
+                    update_config(&base, |saved| apply_ssh_set(saved, &hosts))?;
                 println!(
                     "ssh targets saved ({} host{}; active: {})",
                     targets.len(),
@@ -304,10 +324,12 @@ fn execute(cli: Cli) -> Result<(), String> {
                 Ok(())
             }
             SshCommand::Clear => {
-                config.ssh_targets.clear();
-                config.ssh_active.clear();
-                config.ssh_port = 0;
-                save_config(&base, &config)?;
+                update_config(&base, |config| {
+                    config.ssh_targets.clear();
+                    config.ssh_active.clear();
+                    config.ssh_port = 0;
+                    Ok(())
+                })?;
                 println!("ssh targets cleared");
                 Ok(())
             }
@@ -333,8 +355,8 @@ fn execute(cli: Cli) -> Result<(), String> {
         },
         Commands::Wireproxy { command } => match command {
             WireproxyCommand::Add { paths } => {
-                let imported = apply_wireproxy_add(&base, &mut config, &paths)?;
-                save_config(&base, &config)?;
+                let imported =
+                    update_config(&base, |saved| apply_wireproxy_add(&base, saved, &paths))?;
                 println!(
                     "wireproxy profile{} added ({}): {}",
                     if imported.len() == 1 { "" } else { "s" },
@@ -348,24 +370,28 @@ fn execute(cli: Cli) -> Result<(), String> {
                 Ok(())
             }
             WireproxyCommand::Remove { name } => {
-                remove_wireproxy_profile(&base, &name)?;
-                if config.wireproxy_active == name {
-                    let remaining = list_wireproxy_profiles(&base)?;
-                    config.wireproxy_active = remaining
-                        .first()
-                        .map(|p| p.name.clone())
-                        .unwrap_or_default();
-                    config.wireproxy_port = 0;
-                }
-                save_config(&base, &config)?;
+                update_config(&base, |config| {
+                    remove_wireproxy_profile(&base, &name)?;
+                    if config.wireproxy_active == name {
+                        let remaining = list_wireproxy_profiles(&base)?;
+                        config.wireproxy_active = remaining
+                            .first()
+                            .map(|p| p.name.clone())
+                            .unwrap_or_default();
+                        config.wireproxy_port = 0;
+                    }
+                    Ok(())
+                })?;
                 println!("wireproxy profile removed: {name}");
                 Ok(())
             }
             WireproxyCommand::Clear => {
-                let removed = clear_wireproxy_profiles(&base)?;
-                config.wireproxy_active.clear();
-                config.wireproxy_port = 0;
-                save_config(&base, &config)?;
+                let removed = update_config(&base, |config| {
+                    let removed = clear_wireproxy_profiles(&base)?;
+                    config.wireproxy_active.clear();
+                    config.wireproxy_port = 0;
+                    Ok(removed)
+                })?;
                 println!("wireproxy profiles cleared ({removed} removed)");
                 Ok(())
             }
@@ -398,7 +424,10 @@ fn execute(cli: Cli) -> Result<(), String> {
             }
             WireproxyCommand::SingleSession { mode } => {
                 config.wireproxy_single_session = matches!(mode, RoutingMode::On);
-                save_config(&base, &config)?;
+                update_config(&base, |saved| {
+                    saved.wireproxy_single_session = config.wireproxy_single_session;
+                    Ok(())
+                })?;
                 println!(
                     "wireproxy single-session: {}",
                     if config.wireproxy_single_session {
@@ -413,17 +442,18 @@ fn execute(cli: Cli) -> Result<(), String> {
         Commands::Failover { command } => match command {
             FailoverCommand::Set { targets } => {
                 let order = parse_failover_order(&targets)?;
-                config.failover_order = order;
-                save_config(&base, &config)?;
-                println!(
-                    "failover order: {}",
-                    format_failover_order(&config.failover_order)
-                );
+                update_config(&base, |saved| {
+                    saved.failover_order = order.clone();
+                    Ok(())
+                })?;
+                println!("failover order: {}", format_failover_order(&order));
                 Ok(())
             }
             FailoverCommand::Off => {
-                config.failover_order.clear();
-                save_config(&base, &config)?;
+                update_config(&base, |saved| {
+                    saved.failover_order.clear();
+                    Ok(())
+                })?;
                 println!("failover: off");
                 Ok(())
             }
@@ -539,22 +569,26 @@ fn execute(cli: Cli) -> Result<(), String> {
             control_port,
             password,
         } => {
-            config.tor_socks_port = port;
-            config.tor_port = control_port.unwrap_or_else(|| tor_control_port(port));
-            config.tor_password = password;
-            config.backend = Backend::Tor;
-            save_config(&base, &config)?;
+            let tor_port = update_config(&base, |config| {
+                config.tor_socks_port = port;
+                config.tor_port = control_port.unwrap_or_else(|| tor_control_port(port));
+                config.tor_password = password;
+                config.backend = Backend::Tor;
+                Ok(config.tor_port)
+            })?;
             println!(
                 "Tor SOCKS port configured on 127.0.0.1:{port} (control port {})",
-                config.tor_port
+                tor_port
             );
             Ok(())
         }
         Commands::Wg { conf_path } => {
             let canonical = wireguard::validate_and_canonicalize(&conf_path)?;
-            config.wireguard_conf = canonical.to_string_lossy().into_owned();
-            config.backend = Backend::Wireguard;
-            save_config(&base, &config)?;
+            update_config(&base, |config| {
+                config.wireguard_conf = canonical.to_string_lossy().into_owned();
+                config.backend = Backend::Wireguard;
+                Ok(())
+            })?;
             println!("WireGuard config validated and saved");
             Ok(())
         }

@@ -114,6 +114,22 @@ impl Gateway {
     }
 
     fn start_with(idle_ms: u64, reaper_ms: u64) -> Result<Self, String> {
+        Self::start_listener(|gateway| {
+            let reaper_stop = Arc::clone(&gateway.stop);
+            let reaper_state = Arc::clone(&gateway.state);
+            thread::Builder::new()
+                .name("ocrun-egress-gateway-reaper".into())
+                .spawn(move || {
+                    while !reaper_stop.load(Ordering::Relaxed) {
+                        thread::sleep(Duration::from_millis(reaper_ms));
+                        reap_old(&reaper_state, idle_ms);
+                    }
+                })
+                .map(|_| ())
+        })
+    }
+
+    fn start_listener(start_reaper: impl FnOnce(&Self) -> io::Result<()>) -> Result<Self, String> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .map_err(|err| format!("could not open the local egress gateway port: {err}"))?;
         let local = listener
@@ -163,24 +179,16 @@ impl Gateway {
             })
             .map_err(|err| format!("could not start the local egress gateway thread: {err}"))?;
 
-        let reaper_stop = Arc::clone(&stop);
-        let reaper_state = Arc::clone(&state);
-        thread::Builder::new()
-            .name("ocrun-egress-gateway-reaper".into())
-            .spawn(move || {
-                while !reaper_stop.load(Ordering::Relaxed) {
-                    thread::sleep(Duration::from_millis(reaper_ms));
-                    reap_old(&reaper_state, idle_ms);
-                }
-            })
-            .map_err(|err| format!("could not start the local egress gateway reaper: {err}"))?;
-
-        Ok(Self {
+        // From here on Drop stops and wakes the accept loop on every error.
+        let gateway = Self {
             port: local.port(),
             local,
             state,
             stop,
-        })
+        };
+        start_reaper(&gateway)
+            .map_err(|err| format!("could not start the local egress gateway reaper: {err}"))?;
+        Ok(gateway)
     }
 
     /// The loopback port the gateway listens on. The engine env points here and never changes
@@ -2117,6 +2125,64 @@ mod tests {
         assert_eq!(base64_encode(b"ab"), "YWI=");
         assert_eq!(base64_encode(b"abc"), "YWJj");
         assert_eq!(base64_encode(b""), "");
+    }
+
+    #[test]
+    fn reaper_start_failure_wakes_listener_and_releases_state() {
+        let mut state = std::sync::Weak::new();
+        let result = Gateway::start_listener(|g| {
+            state = Arc::downgrade(&g.state);
+            Err(io::Error::other("injected"))
+        });
+        assert!(result.err().unwrap().contains("injected"));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while state.upgrade().is_some() {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn late_client_after_shutdown_never_enters_handshake() {
+        let gateway = Gateway::start().unwrap();
+        gateway.shutdown();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (client, _) = listener.accept().unwrap();
+        let state = gateway.state.clone();
+        let stop = gateway.stop.clone();
+        let handler = thread::spawn(move || handle_client(client, state, &stop));
+        assert!(wait_closed(&mut peer, Duration::from_secs(1)));
+        handler.join().unwrap().unwrap();
+        assert_eq!(gateway.connection_count(), 0);
+    }
+
+    #[test]
+    fn plain_http_remote_is_tracked_while_request_body_is_pending() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let gateway = Gateway::start().unwrap();
+        gateway.set_direct();
+        let mut client = connect_client(&gateway);
+        write!(
+            client,
+            "POST http://{}/ HTTP/1.1\r\nContent-Length: 90000\r\n\r\n",
+            listener.local_addr().unwrap()
+        )
+        .unwrap();
+        let (mut remote, _) = listener.accept().unwrap();
+        remote
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        assert!(read_head(&mut remote).unwrap().is_some());
+        assert!(
+            gateway
+                .state
+                .lock_conns()
+                .values()
+                .any(|c| c.remote.lock().unwrap().is_some())
+        );
+        gateway.shutdown();
+        assert!(wait_closed(&mut remote, Duration::from_secs(1)));
     }
 
     #[test]

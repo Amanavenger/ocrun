@@ -5,6 +5,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { readRawState, withStateLock } from "./state.ts";
 
 function resolveProfilesDir(): string {
   const fromEnv = process.env.OCRUN_PROFILES_DIR;
@@ -15,18 +16,12 @@ function resolveProfilesDir(): string {
   return path.resolve(currentDir, "../../../../../profiles");
 }
 
-function readRawState(profilesDir: string): Record<string, any> {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(path.join(profilesDir, "state.json"), "utf8"));
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed;
-    }
-  } catch {}
-  return { enabled: false, mappings: {} };
-}
-
 function readEnabled(profilesDir: string): boolean {
-  return readRawState(profilesDir).enabled === true;
+  try {
+    return readRawState(profilesDir)?.enabled === true;
+  } catch {
+    return false;
+  }
 }
 
 function readLastNotice(profilesDir: string): { id: string; message: string; ts: number } | null {
@@ -71,13 +66,12 @@ function writeFileAtomic(targetDir: string, targetName: string, body: string): v
 }
 
 function toggleStateAtomic(profilesDir: string): boolean {
-  const current = readRawState(profilesDir);
-  const next = { ...current, enabled: current.enabled !== true };
-  if (!next.mappings || typeof next.mappings !== "object" || Array.isArray(next.mappings)) {
-    next.mappings = {};
-  }
-  writeFileAtomic(profilesDir, "state.json", JSON.stringify(next, null, 2) + "\n");
-  return next.enabled;
+  return withStateLock(profilesDir, () => {
+    const current = readRawState(profilesDir) ?? { enabled: false, mappings: {} };
+    const next = { ...current, enabled: current.enabled !== true };
+    writeFileAtomic(profilesDir, "state.json", JSON.stringify(next, null, 2) + "\n");
+    return next.enabled;
+  });
 }
 
 export default Plugin.define({
@@ -133,7 +127,13 @@ export default Plugin.define({
               group: "Session",
               palette: true,
               run() {
-                const next = toggleStateAtomic(profilesDir);
+                let next: boolean;
+                try {
+                  next = toggleStateAtomic(profilesDir);
+                } catch (err) {
+                  ctx.ui.toast.show({ title: "ocrun profiles", message: String(err), variant: "error" });
+                  return;
+                }
                 setEnabled(next);
                 ctx.ui.toast.show({
                   title: "ocrun profiles",

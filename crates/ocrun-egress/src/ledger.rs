@@ -92,8 +92,23 @@ pub struct CandidateState {
     pub last_failure_ms: i64,
 }
 
+// Backends keep a snapshot while doing network I/O. Replay only their observations
+// against the latest ledger under the lock, including increments and removals.
+#[derive(Clone, Debug)]
+enum Observation {
+    Works(String, i64),
+    Quota(String, i64),
+    Blocked(String, i64),
+    Seen(String, i64),
+    Failure(String, i64),
+    Cool(String, i64, i64),
+    Ok(String),
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Ledger {
+    pending: Vec<Observation>,
+    loaded_rotations: usize,
     pub buckets: BTreeMap<String, BucketState>,
     pub candidates: BTreeMap<String, CandidateState>,
     /// Timestamps (ms since UNIX epoch) of rotation attempts in the rolling 1-hour window.
@@ -103,12 +118,24 @@ pub struct Ledger {
 
 impl Ledger {
     pub fn load(path: &Path) -> Self {
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return Self::default();
+        Self::read(path).unwrap_or_default()
+    }
+
+    fn read(path: &Path) -> Result<Self, String> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(format!("could not read ledger: {e}")),
         };
-        let Ok(value) = serde_json::from_str::<Value>(&text) else {
-            return Self::default();
-        };
+        let value =
+            serde_json::from_str::<Value>(&text).map_err(|e| format!("invalid ledger: {e}"))?;
+        if !value.is_object()
+            || value
+                .get("rotationTimestampsMs")
+                .is_some_and(|v| !v.is_array())
+        {
+            return Err("invalid ledger structure".into());
+        }
         let mut ledger = Self::default();
         if let Some(buckets) = value.get("buckets").and_then(Value::as_object) {
             for (key, item) in buckets {
@@ -137,16 +164,52 @@ impl Ledger {
             }
         }
         if let Some(items) = value.get("rotationTimestampsMs").and_then(Value::as_array) {
-            ledger.rotation_timestamps_ms = items.iter().filter_map(Value::as_u64).collect();
+            ledger.rotation_timestamps_ms = items
+                .iter()
+                .map(|v| v.as_u64().ok_or("invalid rotation timestamp"))
+                .collect::<Result<_, _>>()?;
+            ledger.loaded_rotations = items.len();
         }
-        ledger
+        Ok(ledger)
     }
 
-    pub fn save(&self, path: &Path) -> Result<(), String> {
-        let mut copy = self.clone();
-        copy.prune(now_ms());
+    pub fn save(&mut self, path: &Path) -> Result<(), String> {
+        let _lock = crate::storage::lock(path)?;
+        let mut latest = Self::read(path)?;
+        for event in &self.pending {
+            match event {
+                Observation::Works(k, t) => latest.mark_works(k, *t),
+                Observation::Quota(k, t) => latest.mark_quota(k, *t),
+                Observation::Blocked(k, t) => latest.mark_ip_blocked(k, *t),
+                Observation::Seen(k, t) => latest.mark_seen(k, *t),
+                Observation::Failure(k, t) => {
+                    latest.mark_candidate_failure(k, *t);
+                }
+                Observation::Cool(k, t, ms) => latest.cool_candidate(k, *t, *ms),
+                Observation::Ok(k) => latest.mark_candidate_ok(k),
+            }
+        }
+        latest.rotation_timestamps_ms.extend(
+            self.rotation_timestamps_ms
+                .iter()
+                .skip(self.loaded_rotations),
+        );
+        latest.write(path)?;
+        *self = latest;
+        Ok(())
+    }
+
+    pub fn clear(path: &Path) -> Result<(), String> {
+        let _lock = crate::storage::lock(path)?;
+        Self::default().write(path)
+    }
+
+    fn write(&mut self, path: &Path) -> Result<(), String> {
+        self.prune(now_ms());
+        self.loaded_rotations = self.rotation_timestamps_ms.len();
+        self.pending.clear();
         let mut buckets = serde_json::Map::new();
-        for (key, state) in &copy.buckets {
+        for (key, state) in &self.buckets {
             buckets.insert(
                 key.clone(),
                 json!({
@@ -160,7 +223,7 @@ impl Ledger {
             );
         }
         let mut candidates = serde_json::Map::new();
-        for (key, state) in &copy.candidates {
+        for (key, state) in &self.candidates {
             candidates.insert(
                 key.clone(),
                 json!({
@@ -174,19 +237,10 @@ impl Ledger {
             "version": 1,
             "buckets": buckets,
             "candidates": candidates,
-            "rotationTimestampsMs": copy.rotation_timestamps_ms,
+            "rotationTimestampsMs": self.rotation_timestamps_ms,
         })
         .to_string();
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)
-                .map_err(|e| format!("could not create the ledger folder: {e}"))?;
-        }
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, &body).is_ok() && std::fs::rename(&tmp, path).is_ok() {
-            return Ok(());
-        }
-        let _ = std::fs::remove_file(&tmp);
-        std::fs::write(path, body).map_err(|e| format!("could not save the egress ledger: {e}"))
+        crate::storage::replace(path, body.as_bytes())
     }
 
     fn prune(&mut self, now: i64) {
@@ -231,6 +285,12 @@ impl Ledger {
 
     pub fn prune_rotations(&mut self, now: i64) {
         let cutoff = (now.max(0) as u64).saturating_sub(ROTATION_WINDOW_MS);
+        self.loaded_rotations = self
+            .rotation_timestamps_ms
+            .iter()
+            .take(self.loaded_rotations)
+            .filter(|&&ts| ts >= cutoff)
+            .count();
         self.rotation_timestamps_ms.retain(|&ts| ts >= cutoff);
     }
 
@@ -253,9 +313,22 @@ impl Ledger {
 
     /// Loads the ledger, appends one rotation attempt timestamp, and atomically persists it.
     pub fn record_rotation_atomic(path: &Path, now: i64) -> Result<(), String> {
-        let mut ledger = Self::load(path);
+        Self::admit_rotation(path, now, None)
+    }
+
+    pub fn admit_rotation(path: &Path, now: i64, limit: Option<u32>) -> Result<(), String> {
+        let _lock = crate::storage::lock(path)?;
+        let mut ledger = Self::read(path)?;
+        if let Some(max) = limit
+            && !ledger.can_rotate(now, max)
+        {
+            let count = ledger.rotations_in_last_hour(now);
+            return Err(format!(
+                "hourly rotation limit reached ({count}/{max} in last hour); wait for the window to reset or pass --force"
+            ));
+        }
         ledger.record_rotation(now);
-        ledger.save(path)
+        ledger.write(path)
     }
 
     pub fn bucket(&self, key: &str) -> Option<&BucketState> {
@@ -281,6 +354,7 @@ impl Ledger {
     }
 
     pub fn mark_works(&mut self, key: &str, now: i64) {
+        self.pending.push(Observation::Works(key.into(), now));
         let state = self.buckets.entry(key.to_owned()).or_default();
         state.quota_until_ms = 0;
         state.blocked_until_ms = 0;
@@ -291,6 +365,7 @@ impl Ledger {
     }
 
     pub fn mark_quota(&mut self, key: &str, now: i64) {
+        self.pending.push(Observation::Quota(key.into(), now));
         let until = quota_reset_at(now);
         let state = self.buckets.entry(key.to_owned()).or_default();
         state.quota_until_ms = state.quota_until_ms.max(until);
@@ -299,6 +374,7 @@ impl Ledger {
     }
 
     pub fn mark_ip_blocked(&mut self, key: &str, now: i64) {
+        self.pending.push(Observation::Blocked(key.into(), now));
         let until = now.saturating_add(IP_BLOCK_QUARANTINE_MS);
         let state = self.buckets.entry(key.to_owned()).or_default();
         state.blocked_until_ms = state.blocked_until_ms.max(until);
@@ -307,6 +383,7 @@ impl Ledger {
     }
 
     pub fn mark_seen(&mut self, key: &str, now: i64) {
+        self.pending.push(Observation::Seen(key.into(), now));
         self.buckets.entry(key.to_owned()).or_default().last_seen_ms = now;
     }
 
@@ -318,6 +395,7 @@ impl Ledger {
 
     /// Records a transport failure for one candidate and returns its cooldown deadline.
     pub fn mark_candidate_failure(&mut self, key: &str, now: i64) -> i64 {
+        self.pending.push(Observation::Failure(key.into(), now));
         let state = self.candidates.entry(key.to_owned()).or_default();
         state.failures = state.failures.saturating_add(1);
         state.last_failure_ms = now;
@@ -330,12 +408,15 @@ impl Ledger {
     /// Puts one candidate on a short cooldown (for example, a non-sticky session template)
     /// without touching its bucket.
     pub fn cool_candidate(&mut self, key: &str, now: i64, cooldown_ms: i64) {
+        self.pending
+            .push(Observation::Cool(key.into(), now, cooldown_ms));
         let state = self.candidates.entry(key.to_owned()).or_default();
         state.last_failure_ms = now;
         state.cooldown_until_ms = state.cooldown_until_ms.max(now.saturating_add(cooldown_ms));
     }
 
     pub fn mark_candidate_ok(&mut self, key: &str) {
+        self.pending.push(Observation::Ok(key.into()));
         self.candidates.remove(key);
     }
 }
@@ -373,6 +454,50 @@ fn rune_time(ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_admission_and_stale_observations_share_one_lock() {
+        let dir = std::env::temp_dir().join(format!("ocrun-admit-{}", std::process::id()));
+        let path = dir.join("ledger.json");
+        Ledger::clear(&path).unwrap();
+        let now = now_ms();
+        let gate = std::sync::Barrier::new(8);
+        let admitted = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..8)
+                .map(|i| {
+                    let (gate, path) = (&gate, &path);
+                    s.spawn(move || {
+                        let mut snapshot = Ledger::load(path);
+                        snapshot.mark_candidate_failure("common", now);
+                        snapshot.mark_works(&i.to_string(), now);
+                        gate.wait();
+                        let accepted = Ledger::admit_rotation(path, now, Some(3)).is_ok();
+                        snapshot.save(path).unwrap();
+                        accepted
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|w| w.join().unwrap())
+                .filter(|ok| *ok)
+                .count()
+        });
+        assert_eq!(admitted, 3);
+        let mut latest = Ledger::load(&path);
+        assert_eq!(latest.rotations_in_last_hour(now), 3);
+        assert_eq!(latest.candidates["common"].failures, 8);
+        assert_eq!(latest.buckets.len(), 8);
+        Ledger::clear(&path).unwrap();
+        latest.mark_quota("new", now);
+        latest.save(&path).unwrap();
+        assert_eq!(latest.buckets.len(), 1);
+        assert!(latest.rotation_timestamps_ms.is_empty());
+        std::fs::write(&path, "{broken").unwrap();
+        assert!(Ledger::admit_rotation(&path, now, Some(3)).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{broken");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn bucket_keys_group_ipv4_and_ipv6_prefixes() {

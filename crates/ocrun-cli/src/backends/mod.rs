@@ -409,10 +409,76 @@ pub(crate) fn rotate_impl(
     )
 }
 
+pub(crate) fn persist_rotation(base: &Path, before: &Config, after: &Config) -> Result<(), String> {
+    update_config(base, |saved| {
+        // A pool/target replacement while probing supersedes our selection.
+        match after.backend {
+            Backend::Proxy
+                if saved.proxy_pool == before.proxy_pool
+                    && saved.proxy_active == before.proxy_active =>
+            {
+                saved.proxy_active.clone_from(&after.proxy_active)
+            }
+            Backend::Ssh
+                if saved.ssh_targets == before.ssh_targets
+                    && saved.ssh_active == before.ssh_active =>
+            {
+                saved.ssh_active.clone_from(&after.ssh_active)
+            }
+            Backend::Wireproxy if saved.wireproxy_active == before.wireproxy_active => {
+                saved.wireproxy_active.clone_from(&after.wireproxy_active)
+            }
+            Backend::Warp => {
+                saved.warp_last_rotation_ms =
+                    saved.warp_last_rotation_ms.max(after.warp_last_rotation_ms)
+            }
+            _ => {}
+        }
+        Ok(())
+    })
+}
+
+fn commit_primary_route(
+    current: &mut Config,
+    trial: Config,
+    changed: bool,
+    current_failover: Option<FailoverTarget>,
+) -> Option<FailoverTarget> {
+    if changed {
+        *current = trial;
+        None
+    } else {
+        current_failover
+    }
+}
+
+#[test]
+fn unchanged_primary_keeps_session_configuration_and_active_failover() {
+    let mut current = Config::default();
+    let trial = Config {
+        routing: true,
+        backend: Backend::Proxy,
+        ..current.clone()
+    };
+    let active = Some(FailoverTarget::Ssh);
+    assert_eq!(
+        commit_primary_route(&mut current, trial.clone(), false, active),
+        active
+    );
+    assert!(!current.routing);
+    assert_eq!(current.backend, Backend::Warp);
+    assert_eq!(
+        commit_primary_route(&mut current, trial, true, active),
+        None
+    );
+    assert!(current.routing);
+    assert_eq!(current.backend, Backend::Proxy);
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rotate_impl_with_failover(
     base: &Path,
-    config: &mut Config,
+    current: &mut Config,
     force: Option<Backend>,
     force_rotation: bool,
     live: Option<&Arc<Gateway>>,
@@ -420,6 +486,8 @@ pub(crate) fn rotate_impl_with_failover(
     current_failover: Option<FailoverTarget>,
 ) -> Result<RotationOutcome, String> {
     let _deadline = RotationDeadline::enter(Instant::now() + USQUE_ROTATION_BUDGET);
+    let mut trial = current.clone();
+    let config = &mut trial;
     if !probe_policy_allows_accounting(config) {
         return Err("rotation skipped: the probe or trace may be routed directly".into());
     }
@@ -429,20 +497,14 @@ pub(crate) fn rotate_impl_with_failover(
     config.routing = true;
     let ledger_path = base.join("egress-ledger.json");
     let now = now_ms();
-    if !force_rotation {
-        let ledger = Ledger::load(&ledger_path);
-        if !ledger.can_rotate(now, config.max_rotations_per_hour) {
-            let count = ledger.rotations_in_last_hour(now);
-            return Err(format!(
-                "hourly rotation limit reached ({count}/{} in last hour); wait for the window to reset or pass --force",
-                config.max_rotations_per_hour
-            ));
-        }
-    }
     if config.backend == Backend::Wireguard && config.failover_order.is_empty() {
         return Err(wireguard::rotation_error());
     }
-    Ledger::record_rotation_atomic(&ledger_path, now)?;
+    Ledger::admit_rotation(
+        &ledger_path,
+        now,
+        (!force_rotation).then_some(config.max_rotations_per_hour),
+    )?;
     let primary_result = match config.backend {
         Backend::Proxy => rotate_proxy_pool(base, config, force_rotation),
         Backend::Tor => rotate_tor(base, config, force_rotation),
@@ -456,20 +518,11 @@ pub(crate) fn rotate_impl_with_failover(
     let (changed, active_failover) = match primary_result {
         Ok(changed) => {
             config.routing = true;
-            if live.is_some() {
-                // A policy update may be saved while its ctl.sock request waits for us.
-                let saved = load_config(base)?;
-                let mut settings = config.clone();
-                settings.route_scope = saved.route_scope;
-                settings.direct_bypass = saved.direct_bypass;
-                save_config(base, &settings)?;
-            } else {
-                save_config(base, config)?;
-            }
             if changed {
+                persist_rotation(base, current, config)?;
                 swap_live_route(base, config, live)?;
             }
-            (changed, if changed { None } else { current_failover })
+            (changed, None)
         }
         Err(primary_err) => {
             if is_non_ip_refusal_error(&primary_err)
@@ -502,6 +555,8 @@ pub(crate) fn rotate_impl_with_failover(
         Ok(purged) => (purged, None),
         Err(error) => (false, Some(format!("identity cleanup failed: {error}"))),
     };
+    let active_failover =
+        active_failover.or_else(|| commit_primary_route(current, trial, changed, current_failover));
     Ok(RotationOutcome {
         rotated: changed,
         identity_purged,

@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { readRawState, withStateLock } from "./state.ts";
 
 const MAX_PROFILE_BYTES = 64 * 1024;
 const MAX_INDEX_BYTES = 512 * 1024;
@@ -233,11 +234,8 @@ function referencedRemotePaths(remote: RemoteProfileConfig): Set<string> {
 
 function readState(profilesDir: string): StateReadResult {
   try {
-    const raw = fs.readFileSync(path.join(profilesDir, "state.json"), "utf8");
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object") {
-      return { state: null, error: "state.json is not an object" };
-    }
+    const parsed = readRawState(profilesDir);
+    if (!parsed) return { state: null, error: null };
     const enabled = parsed.enabled === true;
     const mappings: Record<string, string> = {};
     if (parsed.mappings && typeof parsed.mappings === "object" && !Array.isArray(parsed.mappings)) {
@@ -248,12 +246,18 @@ function readState(profilesDir: string): StateReadResult {
       }
     }
     const remote = sanitizeRemote(parsed.remote);
+    if (Object.keys(mappings).length !== Object.keys(parsed.mappings ?? {}).length ||
+        (parsed.remote != null && (!remote ||
+          remote.ref !== (parsed.remote.ref ?? "main") ||
+          remote.manifestPath !== (parsed.remote.manifestPath ?? "manifest.json") ||
+          Object.keys(remote.mappings).length !== Object.keys(parsed.remote.mappings ?? {}).length ||
+          Object.keys(remote.pins).length !== Object.keys(parsed.remote.pins ?? {}).length ||
+          Object.keys(remote.files).length !== Object.keys(parsed.remote.files ?? {}).length))) {
+      throw new Error("invalid profile state");
+    }
     const state: ProfileState = remote ? { enabled, mappings, remote } : { enabled, mappings };
     return { state, error: null };
   } catch (err: any) {
-    if (err && err.code === "ENOENT") {
-      return { state: null, error: null };
-    }
     return { state: null, error: err instanceof Error ? err.message : String(err) };
   }
 }
@@ -362,7 +366,7 @@ function readProfileTextFromDir(
     if (stat.size > MAX_PROFILE_BYTES) {
       return { text: null, error: `profile exceeds ${MAX_PROFILE_BYTES} bytes: ${name}` };
     }
-    const text = fs.readFileSync(resolvedFile, "utf8");
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(fs.readFileSync(resolvedFile));
     if (text.trim().length === 0) {
       return { text: null, error: `profile is empty or whitespace-only: ${name}` };
     }
@@ -430,10 +434,10 @@ function parseManifestMappings(rawJson: string): Record<string, string> {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error("manifest JSON must be an object");
   }
-  const source =
-    parsed.mappings && typeof parsed.mappings === "object" && !Array.isArray(parsed.mappings)
-      ? (parsed.mappings as Record<string, unknown>)
-      : (parsed as Record<string, unknown>);
+  const source = "mappings" in parsed ? parsed.mappings : parsed;
+  if (!source || typeof source !== "object" || Array.isArray(source)) {
+    throw new Error("manifest mappings must be an object");
+  }
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(source)) {
     if (
@@ -444,6 +448,8 @@ function parseManifestMappings(rawJson: string): Record<string, string> {
       isValidRepoRelPath(v, true)
     ) {
       out[k.toLowerCase()] = v;
+    } else {
+      throw new Error("invalid manifest mapping");
     }
   }
   return out;
@@ -454,6 +460,7 @@ function parseTreeMappings(rawJson: string): Record<string, string> {
   if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.tree)) {
     throw new Error("Git Trees response missing tree array");
   }
+  if (parsed.truncated === true) throw new Error("refusing truncated Git Trees response");
   const paths: string[] = [];
   for (const entry of parsed.tree) {
     if (!entry || entry.type !== "blob" || typeof entry.path !== "string") continue;
@@ -474,15 +481,37 @@ function parseTreeMappings(rawJson: string): Record<string, string> {
   return out;
 }
 
+function sameSource(a: RemoteProfileConfig | undefined, b: RemoteProfileConfig): a is RemoteProfileConfig {
+  return !!a && a.repo === b.repo && a.ref === b.ref && a.manifestPath === b.manifestPath;
+}
+
+function editState(profilesDir: string, edit: (state: ProfileState) => void): ProfileState {
+  return withStateLock(profilesDir, () => {
+    const { state, error } = readState(profilesDir);
+    if (error) throw new Error(error);
+    const current: ProfileState = state ?? { enabled: false, mappings: {} };
+    const before = current.remote;
+    const mappings = before?.mappings;
+    edit(current);
+    writeStateAtomic(profilesDir, current);
+    if (before && !sameSource(current.remote, before)) removeRemoteDir(profilesDir);
+    else if (current.remote && mappings !== current.remote.mappings) {
+      pruneOrphanRemoteFiles(profilesDir, current.remote.files);
+    }
+    return current;
+  });
+}
+
 function updateRemoteState(
   profilesDir: string,
+  expected: RemoteProfileConfig,
   mutator: (remote: RemoteProfileConfig) => void,
-): RemoteProfileConfig | undefined {
-  const { state } = readState(profilesDir);
-  if (!state || !state.remote) return undefined;
-  mutator(state.remote);
-  writeStateAtomic(profilesDir, state);
-  return state.remote;
+): void {
+  editState(profilesDir, (state) => {
+    if (!sameSource(state.remote, expected) || state.remote.indexKind !== expected.indexKind ||
+        state.remote.indexEtag !== expected.indexEtag) throw new Error("profile repository or index changed during sync");
+    mutator(state.remote);
+  });
 }
 
 async function refreshRemoteIndex(
@@ -490,7 +519,7 @@ async function refreshRemoteIndex(
   remote: RemoteProfileConfig,
   deadlineMs: number,
 ): Promise<{ ok: boolean; status: string; error: string | null }> {
-  const remaining = () => Math.max(250, deadlineMs - Date.now());
+  const remaining = () => Math.max(0, deadlineMs - Date.now());
   const manifestUrl = assertAllowedGitHubUrl(
     `${GITHUB_RAW_BASE}/${remote.repo}/${encodePathSegments(remote.ref)}/${encodePathSegments(remote.manifestPath)}`,
   );
@@ -509,13 +538,13 @@ async function refreshRemoteIndex(
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    updateRemoteState(profilesDir, (r) => {
+    updateRemoteState(profilesDir, remote, (r) => {
       r.lastError = msg;
     });
     return { ok: false, status: "error", error: msg };
   }
-  if (res.status === 304) {
-    updateRemoteState(profilesDir, (r) => {
+  if (res.status === 304 && manifestHeaders["If-None-Match"]) {
+    updateRemoteState(profilesDir, remote, (r) => {
       r.lastSyncMs = Date.now();
       r.lastError = "";
     });
@@ -526,7 +555,7 @@ async function refreshRemoteIndex(
       const body = await readBoundedText(res, MAX_INDEX_BYTES);
       const mappings = parseManifestMappings(body);
       const etag = res.headers.get("etag") ?? "";
-      const updatedRemote = updateRemoteState(profilesDir, (r) => {
+      updateRemoteState(profilesDir, remote, (r) => {
         r.indexKind = "manifest";
         r.indexEtag = etag;
         r.mappings = mappings;
@@ -537,11 +566,10 @@ async function refreshRemoteIndex(
         r.lastSyncMs = Date.now();
         r.lastError = "";
       });
-      if (updatedRemote) pruneOrphanRemoteFiles(profilesDir, updatedRemote.files);
       return { ok: true, status: "updated", error: null };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      updateRemoteState(profilesDir, (r) => {
+      updateRemoteState(profilesDir, remote, (r) => {
         r.lastError = msg;
       });
       return { ok: false, status: "error", error: msg };
@@ -549,7 +577,7 @@ async function refreshRemoteIndex(
   }
   if (res.status !== 404) {
     const msg = `manifest fetch failed with HTTP ${res.status}`;
-    updateRemoteState(profilesDir, (r) => {
+    updateRemoteState(profilesDir, remote, (r) => {
       r.lastError = msg;
     });
     return { ok: false, status: "error", error: msg };
@@ -575,13 +603,13 @@ async function refreshRemoteIndex(
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    updateRemoteState(profilesDir, (r) => {
+    updateRemoteState(profilesDir, remote, (r) => {
       r.lastError = msg;
     });
     return { ok: false, status: "error", error: msg };
   }
-  if (treeRes.status === 304) {
-    updateRemoteState(profilesDir, (r) => {
+  if (treeRes.status === 304 && treeHeaders["If-None-Match"]) {
+    updateRemoteState(profilesDir, remote, (r) => {
       r.lastSyncMs = Date.now();
       r.lastError = "";
     });
@@ -592,7 +620,7 @@ async function refreshRemoteIndex(
       const body = await readBoundedText(treeRes, MAX_INDEX_BYTES);
       const mappings = parseTreeMappings(body);
       const etag = treeRes.headers.get("etag") ?? "";
-      const updatedRemote = updateRemoteState(profilesDir, (r) => {
+      updateRemoteState(profilesDir, remote, (r) => {
         r.indexKind = "tree";
         r.indexEtag = etag;
         r.mappings = mappings;
@@ -603,21 +631,31 @@ async function refreshRemoteIndex(
         r.lastSyncMs = Date.now();
         r.lastError = "";
       });
-      if (updatedRemote) pruneOrphanRemoteFiles(profilesDir, updatedRemote.files);
       return { ok: true, status: "updated", error: null };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      updateRemoteState(profilesDir, (r) => {
+      updateRemoteState(profilesDir, remote, (r) => {
         r.lastError = msg;
       });
       return { ok: false, status: "error", error: msg };
     }
   }
   const msg = `tree index fetch failed with HTTP ${treeRes.status}`;
-  updateRemoteState(profilesDir, (r) => {
+  updateRemoteState(profilesDir, remote, (r) => {
     r.lastError = msg;
   });
   return { ok: false, status: "error", error: msg };
+}
+
+function cachedText(dir: string, rel: string, entry?: RemoteCachedFile): string | null {
+  if (!entry || entry.localName !== remoteLocalName(rel)) return null;
+  try {
+    if (!fs.lstatSync(path.join(dir, `${entry.localName}.md`)).isFile()) return null;
+    const { text } = readProfileTextFromDir(dir, entry.localName);
+    return text && Buffer.byteLength(text) === entry.sizeBytes ? text : null;
+  } catch {
+    return null;
+  }
 }
 
 async function fetchRemoteFile(
@@ -626,6 +664,7 @@ async function fetchRemoteFile(
   relPath: string,
   deadlineMs: number,
   skipConditional = false,
+  retried = false,
 ): Promise<{ status: "updated" | "unchanged" | "failed"; text: string | null; error: string | null }> {
   if (!isValidRepoRelPath(relPath, true)) {
     return { status: "failed", text: null, error: `invalid remote path: ${relPath}` };
@@ -633,10 +672,7 @@ async function fetchRemoteFile(
   const remoteDir = path.join(profilesDir, "remote");
   const localName = remoteLocalName(relPath);
   const existing = remote.files[relPath];
-  const hasLocal =
-    existing &&
-    isValidProfileName(existing.localName) &&
-    fs.existsSync(path.join(remoteDir, `${existing.localName}.md`));
+  const hasLocal = cachedText(remoteDir, relPath, existing) !== null;
   const url = assertAllowedGitHubUrl(
     `${GITHUB_RAW_BASE}/${remote.repo}/${encodePathSegments(remote.ref)}/${encodePathSegments(relPath)}`,
   );
@@ -648,24 +684,34 @@ async function fetchRemoteFile(
   try {
     res = await fetch(url, {
       headers,
-      signal: AbortSignal.timeout(Math.max(250, deadlineMs - Date.now())),
+      signal: AbortSignal.timeout(Math.max(0, deadlineMs - Date.now())),
     });
     if (res.url) {
       assertAllowedGitHubUrl(res.url);
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    updateRemoteState(profilesDir, (r) => {
+    updateRemoteState(profilesDir, remote, (r) => {
       r.lastError = msg;
     });
     return { status: "failed", text: null, error: msg };
   }
   if (res.status === 304) {
-    return { status: "unchanged", text: null, error: null };
+    const current = readState(profilesDir).state?.remote;
+    if (!sameSource(current, remote) || !referencedRemotePaths(current).has(relPath)) {
+      return { status: "failed", text: null, error: "profile reference changed during fetch" };
+    }
+    const entry = current.files[relPath];
+    const text = headers["If-None-Match"] && entry?.etag === existing.etag
+      ? cachedText(remoteDir, relPath, entry) : null;
+    if (text) return { status: "unchanged", text, error: null };
+    if (!retried && Date.now() < deadlineMs) {
+      return fetchRemoteFile(profilesDir, current, relPath, deadlineMs, true, true);
+    }
   }
   if (res.status !== 200) {
     const msg = `remote file fetch failed (${relPath}): HTTP ${res.status}`;
-    updateRemoteState(profilesDir, (r) => {
+    updateRemoteState(profilesDir, remote, (r) => {
       r.lastError = msg;
     });
     return { status: "failed", text: null, error: msg };
@@ -676,17 +722,21 @@ async function fetchRemoteFile(
       throw new Error(`remote profile is empty or whitespace-only: ${relPath}`);
     }
     const sizeBytes = Buffer.byteLength(text, "utf8");
-    writeFileAtomic(remoteDir, `${localName}.md`, text);
     const etag = res.headers.get("etag") ?? "";
     const now = Date.now();
-    updateRemoteState(profilesDir, (r) => {
+    updateRemoteState(profilesDir, remote, (r) => {
+      if (!referencedRemotePaths(r).has(relPath) ||
+          JSON.stringify(r.files[relPath]) !== JSON.stringify(existing)) {
+        throw new Error("profile reference or cache changed during sync");
+      }
+      writeFileAtomic(remoteDir, `${localName}.md`, text);
       r.files[relPath] = { localName, etag, sizeBytes, updatedMs: now };
       r.lastError = "";
     });
     return { status: "updated", text, error: null };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    updateRemoteState(profilesDir, (r) => {
+    updateRemoteState(profilesDir, remote, (r) => {
       r.lastError = msg;
     });
     return { status: "failed", text: null, error: msg };
@@ -703,7 +753,7 @@ type SyncCounts = {
 };
 
 async function runFullSync(profilesDir: string, timeoutMs: number): Promise<SyncCounts> {
-  const { state } = readState(profilesDir);
+  const { state, error } = readState(profilesDir);
   if (!state || !state.remote) {
     return {
       repo: "",
@@ -711,7 +761,7 @@ async function runFullSync(profilesDir: string, timeoutMs: number): Promise<Sync
       updated: 0,
       unchanged: 0,
       failed: 0,
-      error: "no remote profile repo configured",
+      error: error ?? "no remote profile repo configured",
     };
   }
   const deadlineMs = Date.now() + timeoutMs;
@@ -727,14 +777,14 @@ async function runFullSync(profilesDir: string, timeoutMs: number): Promise<Sync
     };
   }
   const refreshed = readState(profilesDir).state?.remote;
-  if (!refreshed) {
+  if (!sameSource(refreshed, state.remote)) {
     return {
       repo: state.remote.repo,
       ref: state.remote.ref,
       updated: 0,
       unchanged: 0,
-      failed: 0,
-      error: null,
+      failed: 1,
+      error: "profile repository changed during sync",
     };
   }
   const uniquePaths = Array.from(referencedRemotePaths(refreshed)).sort();
@@ -750,10 +800,6 @@ async function runFullSync(profilesDir: string, timeoutMs: number): Promise<Sync
       failed += 1;
       lastError = fileRes.error;
     }
-  }
-  const finalRemote = readState(profilesDir).state?.remote;
-  if (finalRemote) {
-    pruneOrphanRemoteFiles(profilesDir, finalRemote.files);
   }
   return { repo: refreshed.repo, ref: refreshed.ref, updated, unchanged, failed, error: lastError };
 }
@@ -817,7 +863,8 @@ export default Plugin.define({
       remote: RemoteProfileConfig,
       deadlineMs: number,
     ) => {
-      const idx = await refreshRemoteIndex(profilesDir, remote, deadlineMs);
+      const idx = await refreshRemoteIndex(profilesDir, remote, deadlineMs)
+        .catch((err) => ({ ok: false, status: "error", error: String(err) }));
       lastFailedIndexAttemptMs = idx.ok ? 0 : Date.now();
       return idx;
     };
@@ -838,7 +885,7 @@ export default Plugin.define({
         );
         if (!idx.ok) return;
         const refreshed = readState(profilesDir).state?.remote;
-        if (!refreshed) return;
+        if (!sameSource(refreshed, current)) return;
         if (model) {
           const resolvedRel = matchRemoteProfile(model.providerID, model.id, refreshed);
           if (resolvedRel) {
@@ -957,7 +1004,7 @@ export default Plugin.define({
       if (matchedRel) {
         const cached = state.remote.files[matchedRel];
         if (cached) {
-          const { text } = readProfileTextFromDir(remoteDir, cached.localName);
+          const text = cachedText(remoteDir, matchedRel, cached);
           if (text) {
             event.system.push({ type: "text", text });
             diag.lastOutcome = `matched remote ${matchedRel}`;
@@ -986,7 +1033,9 @@ export default Plugin.define({
         canAttemptIndexRefresh(now)
       ) {
         await refreshIndexTracked(profilesDir, currentRemote, deadlineMs);
-        currentRemote = readState(profilesDir).state?.remote ?? currentRemote;
+        const refreshed = readState(profilesDir).state;
+        if (!refreshed?.enabled || !sameSource(refreshed.remote, currentRemote)) return;
+        currentRemote = refreshed.remote;
         matchedRel = matchRemoteProfile(model.providerID, model.id, currentRemote);
       }
 
@@ -997,7 +1046,11 @@ export default Plugin.define({
           matchedRel,
           deadlineMs,
           matchedRel === brokenCachedRel,
-        );
+        ).catch((err) => ({ text: null, error: String(err) }));
+        const latest = readState(profilesDir).state;
+        if (!latest?.enabled || !sameSource(latest.remote, currentRemote) ||
+            matchPrefixMap(model.providerID, model.id, latest.mappings) ||
+            matchRemoteProfile(model.providerID, model.id, latest.remote) !== matchedRel) return;
         if (fetched.text) {
           event.system.push({ type: "text", text: fetched.text });
           diag.lastOutcome = `matched remote ${matchedRel}`;
@@ -1029,25 +1082,17 @@ export default Plugin.define({
     });
 
     await ctx.command.transform((editor) => {
-      editor.add({
-        name: "ocprofile",
-        description:
-          "Manage ocrun per-model instruction profiles [on|off|toggle|sync|status|repo set|pin|unpin|show|clear]",
-        execute: async (input) => {
-          const profilesDir = resolveProfilesDir();
-          const rawArg = (input.prompt?.text ?? "").trim();
-          const arg = rawArg.toLowerCase();
-          let message: string;
+      const commandMessage = async (rawArg: string): Promise<string> => {
+        const profilesDir = resolveProfilesDir();
+        const arg = rawArg.toLowerCase();
+        let message: string;
+        try {
           if (arg === "on" || arg === "off" || arg === "toggle") {
-            const { state: existing } = readState(profilesDir);
-            const current = existing ?? { enabled: false, mappings: {} };
-            const nextEnabled = arg === "toggle" ? !current.enabled : arg === "on";
-            const next: ProfileState = current.remote
-              ? { enabled: nextEnabled, mappings: current.mappings, remote: current.remote }
-              : { enabled: nextEnabled, mappings: current.mappings };
-            writeStateAtomic(profilesDir, next);
+            const next = editState(profilesDir, (current) => {
+              current.enabled = arg === "toggle" ? !current.enabled : arg === "on";
+            });
             if (
-              nextEnabled &&
+              next.enabled &&
               next.remote &&
               Date.now() - next.remote.lastSyncMs >= SYNC_COOLDOWN_MS
             ) {
@@ -1066,13 +1111,11 @@ export default Plugin.define({
           } else if (arg === "repo show") {
             message = formatRepoSummary(readState(profilesDir).state?.remote);
           } else if (arg === "repo clear") {
-            const current = readState(profilesDir).state ?? { enabled: false, mappings: {} };
-            const hadRemote = Boolean(current.remote);
-            writeStateAtomic(profilesDir, {
-              enabled: current.enabled,
-              mappings: current.mappings,
+            let hadRemote = false;
+            editState(profilesDir, (current) => {
+              hadRemote = !!current.remote;
+              delete current.remote;
             });
-            removeRemoteDir(profilesDir);
             message = hadRemote ? "ocprofile repo cleared" : "ocprofile repo: none configured";
           } else if (/^repo\s+set\s+/i.test(rawArg)) {
             const rest = rawArg.replace(/^repo\s+set\s+/i, "").trim();
@@ -1089,32 +1132,22 @@ export default Plugin.define({
             } else if (parts.length > 3) {
               message = "Usage: /ocprofile repo set <owner/repo-or-github-url> [ref] [manifest]";
             } else {
-              const current = readState(profilesDir).state ?? { enabled: false, mappings: {} };
-              const sameRepo =
-                current.remote &&
-                current.remote.repo === repo &&
-                current.remote.ref === ref &&
-                current.remote.manifestPath === manifestPath;
-              const nextRemote: RemoteProfileConfig = sameRepo
-                ? current.remote!
-                : {
-                    repo,
-                    ref,
-                    manifestPath,
-                    indexEtag: "",
-                    indexKind: "",
-                    lastSyncMs: 0,
-                    lastError: "",
-                    mappings: {},
-                    pins: {},
-                    files: {},
-                  };
-              if (!sameRepo) removeRemoteDir(profilesDir);
-              writeStateAtomic(profilesDir, {
-                enabled: current.enabled,
-                mappings: current.mappings,
-                remote: nextRemote,
-              });
+              const nextRemote = editState(profilesDir, (current) => {
+                if (current.remote?.repo === repo && current.remote.ref === ref &&
+                    current.remote.manifestPath === manifestPath) return;
+                current.remote = {
+                  repo,
+                  ref,
+                  manifestPath,
+                  indexEtag: "",
+                  indexKind: "",
+                  lastSyncMs: 0,
+                  lastError: "",
+                  mappings: {},
+                  pins: {},
+                  files: {},
+                };
+              }).remote!;
               const idx = await refreshIndexTracked(
                 profilesDir,
                 nextRemote,
@@ -1145,8 +1178,9 @@ export default Plugin.define({
                 message = "ocprofile repo pin: invalid remote .md path";
               } else {
                 const prefix = rawPrefix.toLowerCase();
-                current.remote.pins[prefix] = relPath;
-                writeStateAtomic(profilesDir, current);
+                updateRemoteState(profilesDir, current.remote, (remote) => {
+                  remote.pins[prefix] = relPath;
+                });
                 message = `ocprofile repo pinned: ${prefix} -> ${relPath}`;
               }
             }
@@ -1162,8 +1196,9 @@ export default Plugin.define({
               if (!(prefix in current.remote.pins)) {
                 message = `ocprofile repo unpin: no pin found for '${prefix}'`;
               } else {
-                delete current.remote.pins[prefix];
-                writeStateAtomic(profilesDir, current);
+                updateRemoteState(profilesDir, current.remote, (remote) => {
+                  delete remote.pins[prefix];
+                });
                 message = `ocprofile repo unpinned: ${prefix}`;
               }
             }
@@ -1174,6 +1209,17 @@ export default Plugin.define({
             message =
               "Usage: /ocprofile [on|off|toggle|sync|status|repo set|pin|unpin|show|clear]";
           }
+          return message;
+        } catch (err) {
+          return `ocprofile: ${String(err)}`;
+        }
+      };
+      editor.add({
+        name: "ocprofile",
+        description:
+          "Manage ocrun per-model instruction profiles [on|off|toggle|sync|status|repo set|pin|unpin|show|clear]",
+        execute: async (input) => {
+          const message = await commandMessage((input.prompt?.text ?? "").trim());
           await ctx.session.synthetic({
             sessionID: input.sessionID,
             delivery: input.delivery,

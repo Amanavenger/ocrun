@@ -10,8 +10,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use super::match_profile_prefix;
 use super::{
     MAX_PROFILE_BYTES, RemoteCachedFile, RemoteEndpoints, RemoteProfileConfig, RemoteSyncReport,
-    load_profile_state, profiles_remote_dir, remote_profile_file_path, remove_remote_dir,
-    save_profile_state, write_private_file_atomic,
+    load_profile_state, locked_state, profiles_remote_dir, read_profile_state,
+    remote_profile_file_path, remove_remote_dir, save_profile_state, write_private_file_atomic,
 };
 
 const MAX_INDEX_BYTES: usize = 512 * 1024;
@@ -338,7 +338,7 @@ pub(crate) fn set_profile_repo(
     let repo = normalize_github_repo(raw_repo)?;
     let git_ref = validate_git_ref(raw_ref)?;
     let manifest_path = validate_repo_rel_path(raw_manifest, false)?;
-    let mut state = load_profile_state(base);
+    let (_lock, mut state) = locked_state(base)?;
     let unchanged = state.remote.as_ref().is_some_and(|existing| {
         existing.repo == repo
             && existing.git_ref == git_ref
@@ -347,7 +347,6 @@ pub(crate) fn set_profile_repo(
     let next_remote = if unchanged {
         state.remote.clone().unwrap()
     } else {
-        remove_remote_dir(base)?;
         RemoteProfileConfig {
             repo,
             git_ref,
@@ -357,11 +356,14 @@ pub(crate) fn set_profile_repo(
     };
     state.remote = Some(next_remote.clone());
     save_profile_state(base, &state)?;
+    if !unchanged {
+        remove_remote_dir(base)?;
+    }
     Ok(next_remote)
 }
 
 pub(crate) fn clear_profile_repo(base: &Path) -> Result<bool, String> {
-    let mut state = load_profile_state(base);
+    let (_lock, mut state) = locked_state(base)?;
     let had_remote = state.remote.take().is_some();
     save_profile_state(base, &state)?;
     remove_remote_dir(base)?;
@@ -375,7 +377,7 @@ pub(crate) fn pin_remote_profile(
 ) -> Result<(String, String), String> {
     let prefix = validate_model_prefix(raw_prefix)?;
     let rel_path = validate_repo_rel_path(raw_repo_path, true)?;
-    let mut state = load_profile_state(base);
+    let (_lock, mut state) = locked_state(base)?;
     let Some(remote) = state.remote.as_mut() else {
         return Err(
             "no remote profile repo configured (use 'ocrun profile repo set <owner/repo>')".into(),
@@ -388,7 +390,7 @@ pub(crate) fn pin_remote_profile(
 
 pub(crate) fn unpin_remote_profile(base: &Path, raw_prefix: &str) -> Result<String, String> {
     let prefix = validate_model_prefix(raw_prefix)?;
-    let mut state = load_profile_state(base);
+    let (_lock, mut state) = locked_state(base)?;
     let Some(remote) = state.remote.as_mut() else {
         return Err(
             "no remote profile repo configured (use 'ocrun profile repo set <owner/repo>')".into(),
@@ -463,15 +465,15 @@ fn parse_manifest_json(bytes: &[u8]) -> Result<BTreeMap<String, String>, String>
     let root = value
         .as_object()
         .ok_or_else(|| "manifest JSON must be an object".to_owned())?;
-    let source = root
-        .get("mappings")
-        .and_then(serde_json::Value::as_object)
-        .unwrap_or(root);
+    let source = match root.get("mappings") {
+        Some(value) => value
+            .as_object()
+            .ok_or("manifest mappings must be an object")?,
+        None => root,
+    };
     let mut out = BTreeMap::new();
     for (raw_prefix, raw_path) in source {
-        let Some(rel) = raw_path.as_str() else {
-            continue;
-        };
+        let rel = raw_path.as_str().ok_or("invalid manifest mapping")?;
         let prefix = validate_model_prefix(raw_prefix)?;
         let rel = validate_repo_rel_path(rel, true)?;
         out.insert(prefix, rel);
@@ -482,6 +484,9 @@ fn parse_manifest_json(bytes: &[u8]) -> Result<BTreeMap<String, String>, String>
 fn parse_tree_json(bytes: &[u8]) -> Result<BTreeMap<String, String>, String> {
     let value: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|err| format!("invalid Git Trees JSON: {err}"))?;
+    if value["truncated"] == true {
+        return Err("refusing truncated Git Trees response".into());
+    }
     let entries = value
         .get("tree")
         .and_then(serde_json::Value::as_array)
@@ -511,6 +516,59 @@ fn parse_tree_json(bytes: &[u8]) -> Result<BTreeMap<String, String>, String> {
     Ok(out)
 }
 
+fn commit_remote(
+    base: &Path,
+    expected: &RemoteProfileConfig,
+    prune: bool,
+    edit: impl FnOnce(&mut RemoteProfileConfig) -> Result<(), String>,
+) -> Result<RemoteProfileConfig, String> {
+    let (_lock, mut state) = locked_state(base)?;
+    let current = state
+        .remote
+        .as_mut()
+        .filter(|r| {
+            r.repo == expected.repo
+                && r.git_ref == expected.git_ref
+                && r.manifest_path == expected.manifest_path
+                && r.index_kind == expected.index_kind
+                && r.index_etag == expected.index_etag
+                && r.mappings == expected.mappings
+        })
+        .ok_or("profile repository or index changed during sync")?;
+    edit(current)?;
+    if prune {
+        let referenced: BTreeSet<_> = current
+            .mappings
+            .values()
+            .chain(current.pins.values())
+            .collect();
+        current.files.retain(|rel, _| referenced.contains(rel));
+    }
+    save_profile_state(base, &state)?;
+    let remote = state.remote.unwrap();
+    if prune {
+        prune_orphan_remote_files(base, &remote.files);
+    }
+    Ok(remote)
+}
+
+fn valid_cache(base: &Path, rel: &str, entry: &RemoteCachedFile) -> bool {
+    let path = remote_profile_file_path(base, &entry.local_name);
+    if entry.local_name != remote_local_name(rel)
+        || entry.size_bytes > MAX_PROFILE_BYTES
+        || !fs::symlink_metadata(&path)
+            .is_ok_and(|m| m.is_file() && m.len() == entry.size_bytes as u64)
+    {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|f| f.take(MAX_PROFILE_BYTES as u64 + 1).read_to_end(&mut bytes))
+        .is_ok()
+        && bytes.len() == entry.size_bytes
+        && std::str::from_utf8(&bytes).is_ok_and(|s| !s.trim().is_empty())
+}
+
 pub(crate) fn sync_remote_profiles(base: &Path) -> Result<RemoteSyncReport, String> {
     sync_remote_profiles_with_endpoints(
         base,
@@ -526,11 +584,18 @@ pub(crate) fn sync_remote_profiles_with_endpoints(
     timeout: Duration,
     enforce_github_hosts: bool,
 ) -> Result<RemoteSyncReport, String> {
-    let mut state = load_profile_state(base);
-    let Some(mut remote) = state.remote.clone() else {
+    let Some(original) = read_profile_state(base)?.remote else {
         return Err(
             "no remote profile repo configured (use 'ocrun profile repo set <owner/repo>')".into(),
         );
+    };
+    let mut remote = original.clone();
+    let index_failure = |err: String| -> Result<RemoteSyncReport, String> {
+        commit_remote(base, &original, false, |r| {
+            r.last_error.clone_from(&err);
+            Ok(())
+        })?;
+        Err(err)
     };
 
     let manifest_url = format!(
@@ -549,17 +614,12 @@ pub(crate) fn sync_remote_profiles_with_endpoints(
         http_get_conditional(&manifest_url, manifest_etag, None, timeout, MAX_INDEX_BYTES);
     let (status, etag, body) = match index_res {
         Ok(res) => res,
-        Err(err) => {
-            remote.last_error = err.clone();
-            state.remote = Some(remote);
-            let _ = save_profile_state(base, &state);
-            return Err(err);
-        }
+        Err(err) => return index_failure(err),
     };
 
     let mut index_error: Option<String> = None;
     match status {
-        304 => {
+        304 if manifest_etag.is_some() => {
             remote.last_sync_ms = unix_now_ms();
             remote.last_error.clear();
         }
@@ -592,7 +652,7 @@ pub(crate) fn sync_remote_profiles_with_endpoints(
                 timeout,
                 MAX_INDEX_BYTES,
             ) {
-                Ok((304, _, _)) => {
+                Ok((304, _, _)) if tree_etag.is_some() => {
                     remote.last_sync_ms = unix_now_ms();
                     remote.last_error.clear();
                 }
@@ -616,11 +676,16 @@ pub(crate) fn sync_remote_profiles_with_endpoints(
     }
 
     if let Some(err) = index_error {
-        remote.last_error = err.clone();
-        state.remote = Some(remote);
-        save_profile_state(base, &state)?;
-        return Err(err);
+        return index_failure(err);
     }
+    let remote = commit_remote(base, &original, true, |current| {
+        current.mappings = remote.mappings;
+        current.index_kind = remote.index_kind;
+        current.index_etag = remote.index_etag;
+        current.last_sync_ms = remote.last_sync_ms;
+        current.last_error.clear();
+        Ok(())
+    })?;
 
     let unique_paths: BTreeSet<String> = remote
         .mappings
@@ -628,7 +693,6 @@ pub(crate) fn sync_remote_profiles_with_endpoints(
         .chain(remote.pins.values())
         .cloned()
         .collect();
-    remote.files.retain(|rel, _| unique_paths.contains(rel));
     let mut updated = 0usize;
     let mut unchanged = 0usize;
     let mut failed = 0usize;
@@ -649,15 +713,18 @@ pub(crate) fn sync_remote_profiles_with_endpoints(
         let cached_etag = remote
             .files
             .get(&rel_path)
-            .filter(|entry| {
-                !entry.etag.is_empty()
-                    && remote_profile_file_path(base, &entry.local_name).is_file()
-            })
+            .filter(|entry| !entry.etag.is_empty() && valid_cache(base, &rel_path, entry))
             .map(|entry| entry.etag.as_str());
-        match http_get_conditional(&file_url, cached_etag, None, timeout, MAX_PROFILE_BYTES) {
-            Ok((304, _, _)) => {
+        let mut response =
+            http_get_conditional(&file_url, cached_etag, None, timeout, MAX_PROFILE_BYTES);
+        if matches!(response, Ok((304, _, _))) {
+            if cached_etag.is_some() && valid_cache(base, &rel_path, &remote.files[&rel_path]) {
                 unchanged += 1;
+                continue;
             }
+            response = http_get_conditional(&file_url, None, None, timeout, MAX_PROFILE_BYTES);
+        }
+        match response {
             Ok((200, next_etag, file_bytes)) => {
                 let valid = std::str::from_utf8(&file_bytes)
                     .map_err(|_| format!("remote profile '{rel_path}' is not valid UTF-8"))
@@ -672,17 +739,31 @@ pub(crate) fn sync_remote_profiles_with_endpoints(
                     });
                 match valid {
                     Ok(()) => {
-                        let dest = remote_profile_file_path(base, &local_name);
-                        write_private_file_atomic(&dest, &file_bytes)?;
-                        remote.files.insert(
-                            rel_path,
-                            RemoteCachedFile {
-                                local_name,
-                                etag: next_etag,
-                                size_bytes: file_bytes.len(),
-                                updated_ms: unix_now_ms(),
-                            },
-                        );
+                        commit_remote(base, &remote, false, |current| {
+                            if !current
+                                .mappings
+                                .values()
+                                .chain(current.pins.values())
+                                .any(|rel| rel == &rel_path)
+                                || current.files.get(&rel_path) != remote.files.get(&rel_path)
+                            {
+                                return Err("profile reference or cache changed during sync".into());
+                            }
+                            write_private_file_atomic(
+                                &remote_profile_file_path(base, &local_name),
+                                &file_bytes,
+                            )?;
+                            current.files.insert(
+                                rel_path,
+                                RemoteCachedFile {
+                                    local_name,
+                                    etag: next_etag,
+                                    size_bytes: file_bytes.len(),
+                                    updated_ms: unix_now_ms(),
+                                },
+                            );
+                            Ok(())
+                        })?;
                         updated += 1;
                     }
                     Err(err) => {
@@ -702,8 +783,10 @@ pub(crate) fn sync_remote_profiles_with_endpoints(
         }
     }
 
-    remote.last_error = last_file_error.clone();
-    prune_orphan_remote_files(base, &remote.files);
+    let remote = commit_remote(base, &remote, true, |current| {
+        current.last_error.clone_from(&last_file_error);
+        Ok(())
+    })?;
     let report = RemoteSyncReport {
         repo: remote.repo.clone(),
         git_ref: remote.git_ref.clone(),
@@ -714,9 +797,137 @@ pub(crate) fn sync_remote_profiles_with_endpoints(
         cached: remote.files.len(),
         last_error: last_file_error,
     };
-    state.remote = Some(remote);
-    save_profile_state(base, &state)?;
     Ok(report)
+}
+
+#[cfg(test)]
+#[test]
+fn partial_or_malformed_indexes_are_not_empty_repositories() {
+    assert!(parse_tree_json(br#"{"tree":[],"truncated":true}"#).is_err());
+    for invalid in ["[]", "false", "null", "42", r#"{"a":{}}"#] {
+        assert!(parse_manifest_json(format!(r#"{{"mappings":{invalid}}}"#).as_bytes()).is_err());
+    }
+    assert!(
+        parse_manifest_json(br#"{"mappings":{}}"#)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn sync_commits_preserve_edits_and_reject_old_sources_before_writes() {
+    let base = std::env::temp_dir().join(format!("ocrun-sync-race-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let original = set_profile_repo(&base, "a/b", "main", "manifest.json").unwrap();
+    set_profiles_enabled(&base, true).unwrap();
+    pin_remote_profile(&base, "test", "p.md").unwrap();
+    let saved = commit_remote(&base, &original, true, |r| {
+        r.last_sync_ms = 123;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(saved.pins["test"], "p.md");
+    assert!(load_profile_state(&base).enabled);
+    for (repo, git_ref, manifest) in [
+        ("a/c", "main", "manifest.json"),
+        ("a/b", "next", "manifest.json"),
+        ("a/b", "main", "different.json"),
+    ] {
+        set_profile_repo(&base, repo, git_ref, manifest).unwrap();
+        assert!(commit_remote(&base, &original, true, |_| panic!("stale write")).is_err());
+    }
+    let current = load_profile_state(&base).remote.unwrap();
+    let orphan = remote_profile_file_path(&base, "keep");
+    write_private_file_atomic(&orphan, b"keep").unwrap();
+    let state = profiles_state_path(&base);
+    assert!(
+        commit_remote(&base, &current, true, |_| {
+            fs::remove_file(&state).unwrap();
+            fs::create_dir(&state).unwrap();
+            Ok(())
+        })
+        .is_err()
+    );
+    assert!(orphan.exists());
+    assert!(set_profiles_enabled(&base, false).is_err());
+    assert!(clear_profile_repo(&base).is_err());
+    assert!(orphan.exists());
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn cache_disappearing_during_conditional_get_retries_without_etag() {
+    use std::io::{BufRead, BufReader, Write};
+    let base = std::env::temp_dir().join(format!("ocrun-sync-304-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let original = set_profile_repo(&base, "a/b", "main", "manifest.json").unwrap();
+    let name = remote_local_name("x.md");
+    let file = remote_profile_file_path(&base, &name);
+    write_private_file_atomic(&file, b"old").unwrap();
+    commit_remote(&base, &original, false, |r| {
+        r.files.insert(
+            "x.md".into(),
+            RemoteCachedFile {
+                local_name: name,
+                etag: "\"x\"".into(),
+                size_bytes: 3,
+                updated_ms: 1,
+            },
+        );
+        Ok(())
+    })
+    .unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let cached = file.clone();
+    let server = std::thread::spawn(move || {
+        for (idx, (status, body)) in [
+            ("200 OK", r#"{"x":"x.md"}"#),
+            ("304 Not Modified", ""),
+            ("200 OK", "new"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (mut socket, _) = listener.accept().unwrap();
+            let headers: Vec<_> = BufReader::new(&socket)
+                .lines()
+                .map(Result::unwrap)
+                .take_while(|s| !s.is_empty())
+                .collect();
+            assert_eq!(
+                headers
+                    .iter()
+                    .any(|h| h.to_lowercase().starts_with("if-none-match:")),
+                idx == 1
+            );
+            if idx == 1 {
+                fs::remove_file(&cached).unwrap();
+            }
+            write!(
+                socket,
+                "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    let report = sync_remote_profiles_with_endpoints(
+        &base,
+        &RemoteEndpoints {
+            api_base: url.clone(),
+            raw_base: url,
+        },
+        Duration::from_secs(3),
+        false,
+    )
+    .unwrap();
+    assert_eq!((report.updated, report.unchanged, report.failed), (1, 0, 0));
+    server.join().unwrap();
+    assert_eq!(fs::read(file).unwrap(), b"new");
+    fs::remove_dir_all(base).unwrap();
 }
 
 #[cfg(test)]

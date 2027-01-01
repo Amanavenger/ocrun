@@ -64,7 +64,7 @@ pub(crate) struct CommandRoute {
 }
 
 pub(crate) fn command_route(base: &Path, config: &Config) -> Result<CommandRoute, String> {
-    let status = ctl_request(&base.join("ctl.sock"), json!({"method":"status"})).ok();
+    let status = live_status(&base.join("ctl.sock"), CTL_TIMEOUT)?;
     if let Some(port) = status
         .as_ref()
         .filter(|response| response["ok"].as_bool() == Some(true))

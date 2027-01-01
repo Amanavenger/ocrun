@@ -23,8 +23,7 @@ use std::time::{Duration, Instant};
 pub(crate) fn ledger_command(base: &Path, action: Option<LedgerAction>) -> Result<(), String> {
     let path = base.join("egress-ledger.json");
     if matches!(action, Some(LedgerAction::Clear)) {
-        fs::write(&path, "{\"version\":1,\"buckets\":{},\"candidates\":{}}\n")
-            .map_err(|e| e.to_string())?;
+        Ledger::clear(&path)?;
         println!("ledger cleared");
         return Ok(());
     }

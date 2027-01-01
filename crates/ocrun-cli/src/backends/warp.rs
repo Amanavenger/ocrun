@@ -150,6 +150,7 @@ pub(crate) fn rotate_warp(
     }
 }
 pub(crate) fn routing(base: &Path, config: &mut Config, mode: RoutingMode) -> Result<(), String> {
+    let old_flags = config.warp_trusted_flags;
     match mode {
         RoutingMode::On => {
             if config.backend == Backend::Wireguard && !config.wireguard_conf.is_empty() {
@@ -208,7 +209,19 @@ pub(crate) fn routing(base: &Path, config: &mut Config, mode: RoutingMode) -> Re
             }
         }
     }
-    save_config(base, config)?;
+    update_config(base, |saved| {
+        if !config_path(base).try_exists().map_err(|e| e.to_string())? {
+            saved.backend = config.backend;
+        } else if saved.backend != config.backend {
+            return Err("backend changed during routing update; retry".into());
+        }
+        saved.routing = config.routing;
+        if config.backend == Backend::Warp {
+            saved.warp_trusted_flags &= !(old_flags & !config.warp_trusted_flags);
+            saved.warp_trusted_flags |= config.warp_trusted_flags & !old_flags;
+        }
+        Ok(())
+    })?;
     swap_live_route(base, config, None)
 }
 
@@ -337,11 +350,13 @@ pub(crate) fn repair_warp(base: &Path) -> Result<(), String> {
         run_checked("sudo", &["launchctl", "bootout", "system", plist])?;
         run_checked("sudo", &["launchctl", "bootstrap", "system", plist])?;
     }
-    let mut config = load_config(base)?;
-    config.backend = Backend::Warp;
-    config.warp_trusted_flags |= unblock_trusted_warp()?;
-    config.routing = true;
-    save_config(base, &config)?;
+    let flags = unblock_trusted_warp()?;
+    let config = update_config(base, |config| {
+        config.backend = Backend::Warp;
+        config.warp_trusted_flags |= flags;
+        config.routing = true;
+        Ok(config.clone())
+    })?;
     ensure_warp_proxy_mode(&config)?;
     warp_checked(&["--accept-tos", "--no-ansi", "connect"])?;
     let (ip, warp) = wait_warp_verified(&config, None, Duration::from_secs(20))?;

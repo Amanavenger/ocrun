@@ -264,27 +264,36 @@ pub(crate) fn config_path(base: &Path) -> PathBuf {
 }
 pub(crate) fn load_config(base: &Path) -> Result<Config, String> {
     let p = config_path(base);
-    if !p.exists() {
-        return Ok(Config::default());
-    }
-    let bytes = fs::read(&p).map_err(|e| format!("could not read egress settings: {e}"))?;
+    let bytes = match fs::read(&p) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
+        Err(e) => return Err(format!("could not read egress settings: {e}")),
+    };
     serde_json::from_slice(&bytes).map_err(|e| format!("egress settings are invalid JSON: {e}"))
 }
-pub(crate) fn save_config(base: &Path, config: &Config) -> Result<(), String> {
-    fs::create_dir_all(base).map_err(|e| format!("could not create ocrun data folder: {e}"))?;
+pub(crate) fn update_config<T>(
+    base: &Path,
+    edit: impl FnOnce(&mut Config) -> Result<T, String>,
+) -> Result<T, String> {
+    let _lock = ocrun_egress::storage::lock(&config_path(base))?;
+    let mut config = load_config(base)?;
+    let result = edit(&mut config)?;
     set_private_dir(base);
     atomic_write(
         &config_path(base),
-        serde_json::to_vec_pretty(config).map_err(|e| e.to_string())?,
-    )
+        serde_json::to_vec_pretty(&config).map_err(|e| e.to_string())?,
+    )?;
+    Ok(result)
+}
+#[cfg(test)]
+pub(crate) fn save_config(base: &Path, config: &Config) -> Result<(), String> {
+    update_config(base, |saved| {
+        *saved = config.clone();
+        Ok(())
+    })
 }
 pub(crate) fn atomic_write(path: &Path, bytes: Vec<u8>) -> Result<(), String> {
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes).map_err(|e| format!("could not write settings: {e}"))?;
-    set_private(&tmp);
-    fs::rename(&tmp, path).map_err(|e| format!("could not install settings: {e}"))?;
-    set_private(path);
-    Ok(())
+    ocrun_egress::storage::replace(path, &bytes)
 }
 #[cfg(unix)]
 pub(crate) fn set_private(path: &Path) {

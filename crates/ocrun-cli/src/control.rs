@@ -24,33 +24,40 @@ use std::time::{Duration, Instant};
 #[derive(Debug)]
 pub(crate) struct ClaimedControlListener {
     listener: std::os::unix::net::UnixListener,
-    lock_file: fs::File,
+    pub(crate) lock_file: fs::File,
+    path: PathBuf,
+    inode: u64,
 }
 
 #[cfg(unix)]
-pub(crate) struct ControlSocketCleanup(pub(crate) PathBuf);
-
-#[cfg(unix)]
-impl Drop for ControlSocketCleanup {
+impl Drop for ClaimedControlListener {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        use std::os::unix::fs::MetadataExt;
+        if fs::symlink_metadata(&self.path).is_ok_and(|m| m.ino() == self.inode) {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
 #[cfg(unix)]
 pub(crate) fn ensure_control_socket_unowned(socket: &Path) -> Result<(), String> {
     use std::os::unix::net::UnixStream;
-    if socket.exists() && UnixStream::connect(socket).is_ok() {
-        return Err("another ocrun session already owns ctl.sock".into());
+    match UnixStream::connect(socket) {
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(format!("could not check control socket ownership: {e}")),
+        Ok(_) => Err("another ocrun session already owns ctl.sock".into()),
     }
-    Ok(())
 }
 
 #[cfg(unix)]
-pub(crate) fn bind_control_listener(socket: &Path) -> Result<ClaimedControlListener, String> {
-    use std::os::unix::io::AsRawFd;
-    use std::os::unix::net::{UnixListener, UnixStream};
-
+pub(crate) fn claim_session(socket: &Path) -> Result<fs::File, String> {
     let lock_path = socket.with_extension("lock");
     let lock_file = fs::OpenOptions::new()
         .create(true)
@@ -60,13 +67,18 @@ pub(crate) fn bind_control_listener(socket: &Path) -> Result<ClaimedControlListe
         .open(&lock_path)
         .map_err(|e| format!("could not claim control socket: {e}"))?;
     set_private(&lock_path);
-    if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        if socket.exists() && UnixStream::connect(socket).is_ok() {
-            return Err("another ocrun session already owns ctl.sock".into());
-        }
-        return Err("another ocrun session already owns ctl.sock".into());
-    }
+    lock_file
+        .try_lock()
+        .map_err(|_| "another ocrun session already owns ctl.sock".to_string())?;
     ensure_control_socket_unowned(socket)?;
+    Ok(lock_file)
+}
+
+#[cfg(unix)]
+pub(crate) fn bind_control_listener(socket: &Path) -> Result<ClaimedControlListener, String> {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::net::UnixListener;
+    let lock_file = claim_session(socket)?;
     if socket.exists() {
         fs::remove_file(socket)
             .map_err(|e| format!("could not remove stale control socket: {e}"))?;
@@ -77,6 +89,10 @@ pub(crate) fn bind_control_listener(socket: &Path) -> Result<ClaimedControlListe
     Ok(ClaimedControlListener {
         listener,
         lock_file,
+        path: socket.to_owned(),
+        inode: fs::symlink_metadata(socket)
+            .map_err(|e| e.to_string())?
+            .ino(),
     })
 }
 
@@ -115,10 +131,55 @@ pub(crate) fn start_control(
 }
 
 #[cfg(unix)]
+fn read_request(stream: &mut std::os::unix::net::UnixStream) -> Option<Value> {
+    const MAX_REQUEST: usize = 64 * 1024;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut bytes = Vec::new();
+    let mut chunk = [0; 4096];
+    while bytes.len() < MAX_REQUEST {
+        stream
+            .set_read_timeout(Some(deadline.checked_duration_since(Instant::now())?))
+            .ok()?;
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            break;
+        }
+        if let Some(end) = chunk[..n].iter().position(|b| *b == b'\n') {
+            bytes.extend_from_slice(&chunk[..end]);
+            if bytes.len() <= MAX_REQUEST {
+                return serde_json::from_slice(&bytes).ok();
+            }
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..n]);
+    }
+    None
+}
+
+#[cfg(unix)]
+fn write_response(
+    stream: &mut std::os::unix::net::UnixStream,
+    response: &Value,
+) -> std::io::Result<()> {
+    let line = format!("{response}\n");
+    let mut bytes = line.as_bytes();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !bytes.is_empty() {
+        stream.set_write_timeout(Some(deadline.saturating_duration_since(Instant::now())))?;
+        let n = stream.write(bytes)?;
+        if n == 0 {
+            break;
+        }
+        bytes = &bytes[n..];
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start_control_with_listener(
     base: PathBuf,
-    socket: PathBuf,
+    _socket: PathBuf,
     stop: Arc<AtomicBool>,
     gateway: Option<Arc<Gateway>>,
     config: Config,
@@ -127,28 +188,29 @@ pub(crate) fn start_control_with_listener(
     auto_limit: Arc<Mutex<AutoLimitSnapshot>>,
     claimed: ClaimedControlListener,
 ) -> Result<thread::JoinHandle<()>, String> {
-    let cleanup_socket = socket.clone();
-    let ClaimedControlListener {
-        listener,
-        lock_file,
-    } = claimed;
-    let thread = thread::Builder::new().name("ocrun-control".into()).spawn(move || {
-        let _lock_file = lock_file;
-        let mut live_config = config;
+    claimed
+        .listener
+        .set_nonblocking(true)
+        .map_err(|e| e.to_string())?;
+    thread::Builder::new().name("ocrun-control".into()).spawn(move || {
+        let mut committed = config;
         while !stop.load(Ordering::Acquire) {
-            let (stream, _) = match listener.accept() {
+            let (mut stream, _) = match claimed.listener.accept() {
                 Ok(accepted) => accepted,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(15));
+                    continue;
+                }
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             };
             if stop.load(Ordering::Acquire) { break; }
-            let mut reader = BufReader::new(stream);
-            let mut line = String::new();
-            if reader.read_line(&mut line).is_ok() {
-                let request: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+            if stream.set_nonblocking(false).is_err() { continue; }
+            if let Some(request) = read_request(&mut stream) {
+                if stop.load(Ordering::Acquire) { break; }
+                let mut live_config = committed.clone();
                 let method = request["method"].as_str().unwrap_or("");
-                let previous_routing = live_config.routing;
-                if let Some(route) = request.get("config") {
+                if matches!(method, "swap" | "swap_direct") && let Some(route) = request.get("config") {
                     if let Some(routing) = route["routing"].as_bool() { live_config.routing = routing; }
                     if let Some(backend) = route["backend"].as_str() {
                         live_config.backend = match backend {
@@ -261,7 +323,6 @@ pub(crate) fn start_control_with_listener(
                                     json!({"ok":true,"generation":generation})
                                 }
                                 Err(error) => {
-                                    live_config.routing = previous_routing;
                                     json!({"ok":false,"error":error})
                                 }
                             }
@@ -273,7 +334,6 @@ pub(crate) fn start_control_with_listener(
                                     json!({"ok":true,"generation":generation})
                                 }
                                 Err(error) => {
-                                    live_config.routing = previous_routing;
                                     json!({"ok":false,"error":error})
                                 }
                             }
@@ -285,7 +345,6 @@ pub(crate) fn start_control_with_listener(
                                     json!({"ok":true,"generation":generation})
                                 }
                                 Err(error) => {
-                                    live_config.routing = previous_routing;
                                     json!({"ok":false,"error":error})
                                 }
                             }
@@ -298,12 +357,10 @@ pub(crate) fn start_control_with_listener(
                                 json!({"ok":true,"generation":generation})
                             }
                             Err(e) => {
-                                live_config.routing = previous_routing;
                                 json!({"ok":false,"error":e})
                             }
                         },
                         None => {
-                            live_config.routing = previous_routing;
                             json!({"ok":false,"error":"gateway is not active"})
                         }
                     },
@@ -335,10 +392,9 @@ pub(crate) fn start_control_with_listener(
                         json!({"ok":false,"error":"automatic rotation skipped: route changed or direct"})
                     }
                     "rotate" => {
-                        let mut trial = live_config.clone();
                         match rotate_impl_with_failover(
                             &base,
-                            &mut trial,
+                            &mut live_config,
                             None,
                             request["force"].as_bool().unwrap_or(false),
                             gateway.as_ref(),
@@ -346,7 +402,6 @@ pub(crate) fn start_control_with_listener(
                             active_failover,
                         ) {
                             Ok(outcome) => {
-                                live_config = trial;
                                 active_failover = outcome.active_failover;
                                 rotation_control_response(
                                     live_config.backend,
@@ -359,18 +414,13 @@ pub(crate) fn start_control_with_listener(
                     },
                     _ => json!({"ok":false,"error":"unknown method"}),
                 };
-                let _ = writeln!(reader.get_mut(), "{answer}");
+                if answer["ok"] == true {
+                    committed = live_config;
+                }
+                let _ = write_response(&mut stream, &answer);
             }
         }
-        let _ = fs::remove_file(socket);
-    });
-    match thread {
-        Ok(handle) => Ok(handle),
-        Err(error) => {
-            let _ = fs::remove_file(cleanup_socket);
-            Err(format!("could not start control server: {error}"))
-        }
-    }
+    }).map_err(|error| format!("could not start control server: {error}"))
 }
 #[cfg(not(unix))]
 pub(crate) fn start_control(
@@ -404,18 +454,22 @@ pub(crate) fn ctl_request_classified(
             std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => {
                 CtlErrorKind::Unavailable
             }
-            _ => CtlErrorKind::Unavailable,
+            _ => CtlErrorKind::Other,
         };
         (kind, format!("control socket unavailable: {e}"))
     })?;
-    stream.set_read_timeout(Some(timeout)).ok();
-    stream.set_write_timeout(Some(timeout)).ok();
+    stream
+        .set_read_timeout(Some(timeout))
+        .and_then(|_| stream.set_write_timeout(Some(timeout)))
+        .map_err(|e| {
+            (
+                CtlErrorKind::Other,
+                format!("could not set control timeout: {e}"),
+            )
+        })?;
     writeln!(stream, "{request}").map_err(|e| {
         let kind = match e.kind() {
             std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => CtlErrorKind::Busy,
-            std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset => {
-                CtlErrorKind::Unavailable
-            }
             _ => CtlErrorKind::Other,
         };
         (kind, format!("could not send control request: {e}"))
@@ -424,9 +478,6 @@ pub(crate) fn ctl_request_classified(
     BufReader::new(stream).read_line(&mut line).map_err(|e| {
         let kind = match e.kind() {
             std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => CtlErrorKind::Busy,
-            std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset => {
-                CtlErrorKind::Unavailable
-            }
             _ => CtlErrorKind::Other,
         };
         (kind, format!("could not read control response: {e}"))
@@ -450,11 +501,21 @@ pub(crate) fn ctl_request_classified(
     ))
 }
 
-#[cfg(unix)]
+pub(crate) fn live_status(socket: &Path, timeout: Duration) -> Result<Option<Value>, String> {
+    match ctl_request_classified(socket, json!({"method":"status"}), timeout) {
+        Ok(status) if status["ok"] == true => Ok(Some(status)),
+        Ok(_) => Err("invalid live session status".into()),
+        Err((CtlErrorKind::Unavailable, _)) => Ok(None),
+        Err((CtlErrorKind::Busy, _)) => Err("live session busy; retry after rotation".into()),
+        Err((_, error)) => Err(error),
+    }
+}
+
+#[cfg(all(unix, test))]
 pub(crate) fn ctl_request(path: &Path, request: Value) -> Result<Value, String> {
     ctl_request_with_timeout(path, request, CTL_TIMEOUT)
 }
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 pub(crate) fn ctl_request_with_timeout(
     path: &Path,
     request: Value,
@@ -518,7 +579,7 @@ pub(crate) fn probe_with_model_report(
     model: Option<&str>,
 ) -> Result<ProbeReport, String> {
     let socket = base.join("ctl.sock");
-    match ctl_request_with_timeout(
+    match ctl_request_classified(
         &socket,
         json!({"method":"probe","model":model}),
         CTL_LONG_TIMEOUT,
@@ -547,14 +608,15 @@ pub(crate) fn probe_with_model_report(
                 trace_v6,
             })
         }
-        Err(error) if error.starts_with("control socket unavailable:") => {
+        Err((CtlErrorKind::Unavailable, _)) => {
             let mut probe_config = config.clone();
             if let Some(model) = model {
                 probe_config.probe_model = model.to_owned();
             }
             run_probe_report(base, &probe_config)
         }
-        Err(error) => Err(error),
+        Err((CtlErrorKind::Busy, _)) => Err("live session busy; probe timed out".into()),
+        Err((_, error)) => Err(error),
     }
 }
 pub(crate) fn usage_from_label(label: &str) -> Option<Usage> {
@@ -585,19 +647,16 @@ pub(crate) fn rotate_with_force(
 ) -> Result<(), String> {
     let socket = base.join("ctl.sock");
     let should_forward = if let Some(force_backend) = force_backend {
-        ctl_request(&socket, json!({"method":"status"}))
-            .ok()
-            .and_then(|status| {
-                status["backend"]
-                    .as_str()
-                    .and_then(|name| Backend::from_str(name, true).ok())
-            })
-            == Some(force_backend)
+        live_status(&socket, CTL_TIMEOUT)?.and_then(|status| {
+            status["backend"]
+                .as_str()
+                .and_then(|name| Backend::from_str(name, true).ok())
+        }) == Some(force_backend)
     } else {
         true
     };
     if should_forward {
-        match ctl_request_with_timeout(
+        match ctl_request_classified(
             &socket,
             json!({"method":"rotate","force":force_rotation}),
             CTL_LONG_TIMEOUT,
@@ -624,8 +683,11 @@ pub(crate) fn rotate_with_force(
                 print_rotation_messages(purged, warning);
                 return Ok(());
             }
-            Err(error) if error.starts_with("control socket unavailable:") => {}
-            Err(error) => return Err(error),
+            Err((CtlErrorKind::Unavailable, _)) => {}
+            Err((CtlErrorKind::Busy, _)) => {
+                return Err("live session busy; rotation request timed out".into());
+            }
+            Err((_, error)) => return Err(error),
         }
     }
     let outcome = rotate_impl_with_failover(
@@ -755,6 +817,7 @@ fn apply_managed_wireproxy_swap(
         match guard.active.as_mut() {
             Some(ManagedTunnel::Wireproxy(proc)) => {
                 if !proc.is_alive() {
+                    gateway.clear_upstream();
                     guard.active.take();
                     None
                 } else if verify_tunnel(proc.port, Duration::from_secs(4)).is_ok() {
@@ -783,11 +846,15 @@ fn apply_managed_wireproxy_swap(
         live_config.routing = true;
         return Ok(gateway.set_upstream(socks_upstream(port)));
     }
-    if live_config.wireproxy_single_session {
-        stop_active_wireproxy_tunnels(managed_tunnels);
-    }
     let profile = wireproxy_active_profile(base, live_config)?;
-    let started = start_wireproxy(&profile, free_loopback_port()?)?;
+    let started = replace_wireproxy(
+        live_config.wireproxy_single_session,
+        Some(gateway),
+        Some(managed_tunnels),
+        || start_wireproxy(&profile, free_loopback_port()?).map(Some),
+        start_wireproxy,
+    )?
+    .ok_or("wireproxy replacement rejected")?;
     let (port, stopped) = {
         let mut guard = managed_tunnels
             .lock()
@@ -868,10 +935,7 @@ fn send_live_route_swap(socket: &Path, request: Value) -> Result<(), String> {
             .as_str()
             .unwrap_or("live gateway refused route swap")
             .to_owned()),
-        Err((CtlErrorKind::Unavailable, _)) => {
-            let _ = fs::remove_file(socket);
-            Ok(())
-        }
+        Err((CtlErrorKind::Unavailable, _)) => Ok(()),
         Err((_, error)) => Err(error),
     }
 }

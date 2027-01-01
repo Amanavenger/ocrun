@@ -426,6 +426,7 @@ pub(crate) fn build_wireproxy_args(wrapper_path: &Path) -> Result<Vec<String>, S
 }
 
 pub(crate) struct ManagedWireproxy {
+    pub(crate) profile: WireproxyProfile,
     pub(crate) child: Child,
     pub(crate) port: u16,
     pub(crate) runtime_dir: PathBuf,
@@ -483,6 +484,7 @@ pub(crate) fn start_wireproxy(
         }
     };
     let mut process = ManagedWireproxy {
+        profile: profile.clone(),
         child,
         port,
         runtime_dir,
@@ -659,6 +661,58 @@ pub(crate) fn activate_wireproxy_for_failover(
     Err(last_error)
 }
 
+// Single-session accounts require stopping the previous child first. Preserve
+// the actual running profile (which can differ from the configured primary).
+pub(crate) fn replace_wireproxy<T>(
+    single: bool,
+    live: Option<&Arc<Gateway>>,
+    managed: Option<&Arc<Mutex<ManagedTunnelState>>>,
+    attempt: impl FnOnce() -> Result<Option<T>, String>,
+    restart: impl FnOnce(&WireproxyProfile, u16) -> Result<ManagedWireproxy, String>,
+) -> Result<Option<T>, String> {
+    let Some(owner) = managed.filter(|_| single) else {
+        return attempt();
+    };
+    let (previous, stopped) = {
+        let mut guard = owner
+            .lock()
+            .map_err(|_| "managed tunnel lock is poisoned")?;
+        let previous = match &guard.active {
+            Some(ManagedTunnel::Wireproxy(proc)) => Some((proc.profile.clone(), proc.port)),
+            _ => None,
+        };
+        if previous.is_some()
+            && let Some(gateway) = live
+        {
+            gateway.clear_upstream();
+        }
+        (previous, take_wireproxy_tunnels(&mut guard))
+    };
+    drop(stopped);
+    let result = attempt();
+    if !matches!(result, Ok(Some(_)))
+        && let Some((profile, port)) = previous
+    {
+        let restored = restart(&profile, port).map_err(|e| {
+            let reason = result
+                .as_ref()
+                .err()
+                .map(String::as_str)
+                .unwrap_or("candidate rejected");
+            format!(
+                "{reason}; wireproxy route unavailable: could not restore {}: {e}",
+                profile.name
+            )
+        })?;
+        let mut guard = owner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.active = Some(ManagedTunnel::Wireproxy(restored));
+        if let Some(gateway) = live {
+            gateway.set_upstream(socks_upstream(port));
+        }
+    }
+    result
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_wireproxy_candidate(
     base: &Path,
@@ -676,11 +730,41 @@ fn try_wireproxy_candidate(
     if ledger.candidate_cooling(&key, now) {
         return Ok(None);
     }
-    if config.wireproxy_single_session
-        && let Some(owner) = managed
-    {
-        stop_active_wireproxy_tunnels(owner);
-    }
+    replace_wireproxy(
+        config.wireproxy_single_session,
+        live,
+        managed,
+        || {
+            check_wireproxy_candidate(
+                base,
+                config,
+                profile,
+                old_bucket,
+                force_rotation,
+                ledger,
+                ledger_path,
+                live,
+                managed,
+            )
+        },
+        start_wireproxy,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_wireproxy_candidate(
+    base: &Path,
+    config: &Config,
+    profile: &WireproxyProfile,
+    old_bucket: Option<&str>,
+    force_rotation: bool,
+    ledger: &mut Ledger,
+    ledger_path: &Path,
+    live: Option<&Arc<Gateway>>,
+    managed: Option<&Arc<Mutex<ManagedTunnelState>>>,
+) -> Result<Option<Option<u16>>, String> {
+    let key = profile.candidate_id();
+    let now = now_ms();
     let port = free_loopback_port()?;
     let candidate = match start_wireproxy(profile, port) {
         Ok(process) => process,

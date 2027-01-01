@@ -384,42 +384,56 @@ pub(crate) fn local_proxy(gateway: Option<&Arc<Gateway>>) -> Option<String> {
 }
 #[cfg(unix)]
 pub(crate) static CHILD_PID: AtomicI32 = AtomicI32::new(0);
+#[cfg(unix)]
+static PENDING_SIGNALS: AtomicI32 = AtomicI32::new(0);
+#[cfg(unix)]
+const FORWARDED: [i32; 3] = [libc::SIGTERM, libc::SIGHUP, libc::SIGINT];
 
 #[cfg(unix)]
 extern "C" fn forward_termination_signal(signal: libc::c_int) {
-    let pid = CHILD_PID.load(Ordering::Relaxed);
+    PENDING_SIGNALS.fetch_or(1 << signal, Ordering::SeqCst);
+    flush_signals();
+}
+
+#[cfg(unix)]
+fn flush_signals() {
+    let pid = CHILD_PID.load(Ordering::SeqCst);
     if pid > 0 {
-        unsafe {
-            libc::kill(pid, signal);
+        let pending = PENDING_SIGNALS.swap(0, Ordering::SeqCst);
+        for signal in FORWARDED {
+            if pending & (1 << signal) != 0 {
+                unsafe {
+                    libc::kill(pid, signal);
+                }
+            }
         }
     }
 }
 
 #[cfg(unix)]
 pub(crate) struct SignalForwarding {
-    pub(crate) previous: [(libc::c_int, libc::sighandler_t); 2],
+    previous: Vec<(libc::c_int, libc::sighandler_t)>,
 }
 #[cfg(unix)]
 impl SignalForwarding {
     fn install() -> Result<Self, String> {
         let handler = forward_termination_signal as *const () as libc::sighandler_t;
-        let term = unsafe { libc::signal(libc::SIGTERM, handler) };
-        if term == libc::SIG_ERR {
-            return Err("could not install SIGTERM forwarding".into());
-        }
-        let hup = unsafe { libc::signal(libc::SIGHUP, handler) };
-        if hup == libc::SIG_ERR {
-            unsafe {
-                libc::signal(libc::SIGTERM, term);
+        PENDING_SIGNALS.store(0, Ordering::SeqCst);
+        let mut guard = Self {
+            previous: Vec::new(),
+        };
+        for signal in FORWARDED {
+            let previous = unsafe { libc::signal(signal, handler) };
+            if previous == libc::SIG_ERR {
+                return Err(format!("could not install forwarding for signal {signal}"));
             }
-            return Err("could not install SIGHUP forwarding".into());
+            guard.previous.push((signal, previous));
         }
-        Ok(Self {
-            previous: [(libc::SIGTERM, term), (libc::SIGHUP, hup)],
-        })
+        Ok(guard)
     }
     fn set_child(&self, pid: u32) {
-        CHILD_PID.store(pid as libc::pid_t, Ordering::Release);
+        CHILD_PID.store(pid as libc::pid_t, Ordering::SeqCst);
+        flush_signals();
     }
     fn clear_child(&self) {
         CHILD_PID.store(0, Ordering::Release);
@@ -429,7 +443,7 @@ impl SignalForwarding {
 impl Drop for SignalForwarding {
     fn drop(&mut self) {
         self.clear_child();
-        for (signal, previous) in self.previous {
+        for &(signal, previous) in &self.previous {
             unsafe {
                 libc::signal(signal, previous);
             }
@@ -438,6 +452,37 @@ impl Drop for SignalForwarding {
 }
 #[cfg(not(unix))]
 pub(crate) struct SignalForwarding;
+
+#[cfg(all(test, unix))]
+#[test]
+fn termination_before_pid_publication_is_forwarded() {
+    // Isolate process-wide signal handlers from parallel tests.
+    if std::env::var_os("OCRUN_TEST_SIGNAL_CHILD").is_none() {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "engine::termination_before_pid_publication_is_forwarded",
+            ])
+            .env("OCRUN_TEST_SIGNAL_CHILD", "1")
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    use std::os::unix::process::ExitStatusExt;
+    let guard = SignalForwarding::install().unwrap();
+    for signal in FORWARDED {
+        unsafe {
+            libc::raise(signal);
+        }
+        let mut child = Command::new("sleep").arg("2").spawn().unwrap();
+        guard.set_child(child.id());
+        let result = child.wait().unwrap();
+        guard.clear_child();
+        assert_eq!(result.signal(), Some(signal));
+    }
+}
 #[cfg(not(unix))]
 impl SignalForwarding {
     fn install() -> Result<Self, String> {
@@ -448,24 +493,31 @@ impl SignalForwarding {
 }
 
 pub(crate) fn run(base: &Path, config: &Config, direct: bool, args: RunArgs) -> Result<(), String> {
+    let signal_forwarding = SignalForwarding::install()?;
     let ctl_path = base.join("ctl.sock");
     #[cfg(unix)]
-    let mut claimed_listener = if direct {
-        ensure_control_socket_unowned(&ctl_path)?;
+    let (_session_lock, mut claimed_listener) = if direct {
+        let lock = claim_session(&ctl_path)?;
         stop_isolated_engine(base);
-        None
+        (lock, None)
     } else {
-        Some(claim_control_before_stop(&ctl_path, || {
-            stop_isolated_engine(base)
-        })?)
+        let listener = claim_control_before_stop(&ctl_path, || stop_isolated_engine(base))?;
+        (
+            listener.lock_file.try_clone().map_err(|e| e.to_string())?,
+            Some(listener),
+        )
     };
-    #[cfg(unix)]
-    let _ctl_cleanup = (!direct).then(|| ControlSocketCleanup(ctl_path.clone()));
     #[cfg(not(unix))]
     stop_isolated_engine(base);
 
     let binary = resolve_opencode()?;
-    let signal_forwarding = SignalForwarding::install()?;
+    sync_profile_plugin(base)?;
+    let mut cmd = Command::new(binary);
+    cmd.args(&args.args)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    engine_env(&mut cmd, base)?;
     let route = if !direct {
         startup_route(base, config)?
     } else {
@@ -493,6 +545,10 @@ pub(crate) fn run(base: &Path, config: &Config, direct: bool, args: RunArgs) -> 
     let mut initial_auto_limit = load_auto_limit_state(base);
     initial_auto_limit.enabled = !direct && gateway.is_some() && config.auto_rotate;
     let auto_limit_state = Arc::new(Mutex::new(initial_auto_limit));
+    let retired_tunnel_reaper = gateway
+        .as_ref()
+        .map(|g| spawn_retired_tunnel_reaper(Arc::clone(g), Arc::clone(&managed_tunnels)))
+        .transpose()?;
     #[cfg(unix)]
     let ctl_thread = if !direct {
         Some(start_control_with_listener(
@@ -524,51 +580,37 @@ pub(crate) fn run(base: &Path, config: &Config, direct: bool, args: RunArgs) -> 
     } else {
         None
     };
-    let retired_tunnel_reaper = if !direct {
-        gateway
-            .as_ref()
-            .map(|g| spawn_retired_tunnel_reaper(Arc::clone(g), Arc::clone(&managed_tunnels)))
-            .transpose()?
-    } else {
-        None
-    };
     let watcher_stop = Arc::new(StopSignal::new());
-    let watcher_thread = if !direct && gateway.is_some() && config.auto_rotate {
-        Some(spawn_auto_limit_watcher(
-            base.to_path_buf(),
-            ctl_path.clone(),
-            Arc::clone(&watcher_stop),
-            Arc::clone(&auto_limit_state),
-        )?)
-    } else {
-        None
-    };
-    sync_profile_plugin(base)?;
-    let mut cmd = Command::new(binary);
-    cmd.args(&args.args)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
-    engine_env(&mut cmd, base)?;
-    set_proxy_env(&mut cmd, local_proxy(gateway.as_ref()));
-    let status = match cmd.spawn() {
-        Ok(mut child) => {
-            signal_forwarding.set_child(child.id());
-            let status = child
-                .wait()
-                .map_err(|e| format!("could not wait for OpenCode: {e}"));
-            signal_forwarding.clear_child();
-            status
+    let mut watcher_thread = None;
+    let status = (|| {
+        if !direct && gateway.is_some() && config.auto_rotate {
+            watcher_thread = Some(spawn_auto_limit_watcher(
+                base.to_path_buf(),
+                ctl_path.clone(),
+                Arc::clone(&watcher_stop),
+                Arc::clone(&auto_limit_state),
+            )?);
         }
-        Err(e) => Err(format!("could not start OpenCode: {e}")),
-    };
+        set_proxy_env(&mut cmd, local_proxy(gateway.as_ref()));
+        match cmd.spawn() {
+            Ok(mut child) => {
+                signal_forwarding.set_child(child.id());
+                let status = child
+                    .wait()
+                    .map_err(|e| format!("could not wait for OpenCode: {e}"));
+                if status.is_err() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                signal_forwarding.clear_child();
+                status
+            }
+            Err(e) => Err(format!("could not start OpenCode: {e}")),
+        }
+    })();
     watcher_stop.stop();
-    stop_isolated_engine(base);
     ctl_stop.store(true, Ordering::Release);
-    #[cfg(unix)]
-    if ctl_thread.is_some() {
-        let _ = std::os::unix::net::UnixStream::connect(&ctl_path);
-    }
+    stop_isolated_engine(base);
     if let Some(g) = gateway {
         g.shutdown();
     }
@@ -576,20 +618,12 @@ pub(crate) fn run(base: &Path, config: &Config, direct: bool, args: RunArgs) -> 
         let _ = join.join();
     }
     if let Some(join) = ctl_thread {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let _ = thread::Builder::new()
-            .name("ocrun-ctl-join".into())
-            .spawn(move || {
-                let _ = join.join();
-                let _ = tx.send(());
-            });
-        let _ = rx.recv_timeout(Duration::from_secs(3));
+        let _ = join.join();
     }
     if let Some(reaper) = retired_tunnel_reaper {
         reaper.stop_and_join();
     }
     shutdown_managed_tunnels(&managed_tunnels);
-    drop(signal_forwarding);
     let status = status?;
     if !status.success() {
         return Err(format!("OpenCode exited with {status}"));
