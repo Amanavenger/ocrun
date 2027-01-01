@@ -14,6 +14,44 @@ During a normal running session, a private Unix-domain control socket named `ctl
 
 The CLI supports macOS and Linux. The WARP backend and `ocrun repair` are macOS-only because they use Cloudflare WARP's macOS service. Other backends rely on their respective local services or utilities.
 
+## Installation (macOS & Linux)
+
+> **Windows:** Native Windows is not supported (`ocrun` relies on Unix domain sockets, POSIX file locks, and Unix signals). Run `ocrun` inside **WSL2** using the Linux steps below.
+
+### 1. Install OpenCode v2 CLI
+
+Pick one method:
+
+```sh
+# macOS (Homebrew)
+brew install anomalyco/tap/opencode-v2
+
+# macOS / Linux (official script)
+curl -fsSL https://opencode.ai/v2/install | bash
+
+# Cross-platform (npm)
+npm install -g @opencode/cli
+```
+
+Verify with `opencode --version`.
+
+### 2. Install `ocrun`
+
+Download the prebuilt macOS (`arm64` / `x86_64`) or Linux binary from [GitHub Releases](https://github.com/Amanavenger/ocrun/releases) and place it on your `PATH` (for example `~/.local/bin/ocrun`), or build from source with Cargo:
+
+```sh
+cargo install --git https://github.com/Amanavenger/ocrun ocrun-cli
+ocrun --version
+```
+
+### 3. Install a routing backend (optional)
+
+`ocrun` works immediately in direct mode (`ocrun --direct`). To route OpenCode traffic (`opencode.ai`) through an isolated tunnel while keeping OpenAI, ChatGPT, and MCP servers direct:
+
+* **Usque (recommended, rootless Cloudflare WARP):** Download the matching Darwin/Linux archive from [Diniboy1123/usque Releases](https://github.com/Diniboy1123/usque/releases), verify against `checksums.txt`, and put `usque` on your `PATH`. Then select it with `ocrun backend usque`.
+* **Wireproxy (rootless WireGuard):** Install via `go install github.com/windtf/wireproxy/cmd/wireproxy@latest` or [windtf/wireproxy Releases](https://github.com/windtf/wireproxy/releases), import a WireGuard `.conf` with `ocrun wireproxy add <file.conf>`, and run `ocrun backend wireproxy`.
+* **SSH / Proxy / Tor:** Configure directly with `ocrun ssh set`, `ocrun proxy set`, or `ocrun backend tor`.
+
 ## Backends
 
 - **WARP** — route through an existing Cloudflare WARP installation (macOS only).
