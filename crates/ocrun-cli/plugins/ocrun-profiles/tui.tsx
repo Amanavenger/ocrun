@@ -5,7 +5,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { readRawState, withStateLock } from "./state.ts";
+import { readNotices, readRawState, withStateLock } from "./state.ts";
 
 function resolveProfilesDir(): string {
   const fromEnv = process.env.OCRUN_PROFILES_DIR;
@@ -24,23 +24,19 @@ function readEnabled(profilesDir: string): boolean {
   }
 }
 
-function readLastNotice(profilesDir: string): { id: string; message: string; ts: number } | null {
+function consumeNotices(profilesDir: string, since: number): string | null {
+  const file = path.join(profilesDir, ".last-notice.json");
+  if (!fs.existsSync(file)) return null;
   try {
-    const parsed = JSON.parse(fs.readFileSync(path.join(profilesDir, ".last-notice.json"), "utf8"));
-    if (
-      parsed &&
-      typeof parsed === "object" &&
-      typeof parsed.id === "string" &&
-      parsed.id.length > 0 &&
-      typeof parsed.message === "string" &&
-      parsed.message.length > 0
-    ) {
-      return {
-        id: parsed.id,
-        message: parsed.message,
-        ts: typeof parsed.ts === "number" ? parsed.ts : 0,
-      };
-    }
+    return withStateLock(profilesDir, () => {
+      const pending = readNotices(file).filter((n) => n.ts >= since);
+      fs.unlinkSync(file);
+      if (!pending.length) return null;
+      if (pending.length > 1 && pending.every((n) => n.model)) {
+        return `Missing profiles: ${pending.map((n) => n.model).join(", ")}\nAdd one with: ocrun profile set <model> <path-to-md>`;
+      }
+      return pending.map((n) => n.message).join("\n");
+    });
   } catch {}
   return null;
 }
@@ -79,17 +75,14 @@ export default Plugin.define({
   setup(ctx) {
     const profilesDir = resolveProfilesDir();
     const [enabled, setEnabled] = createSignal(readEnabled(profilesDir));
-    const initialNotice = readLastNotice(profilesDir);
-    let lastShownNoticeId: string | null =
-      initialNotice && initialNotice.ts < Date.now() - 5_000 ? initialNotice.id : null;
+    const since = Date.now() - 5_000;
     const refresh = () => {
       setEnabled(readEnabled(profilesDir));
-      const notice = readLastNotice(profilesDir);
-      if (notice && notice.id !== lastShownNoticeId) {
-        lastShownNoticeId = notice.id;
+      const message = consumeNotices(profilesDir, since);
+      if (message) {
         ctx.ui.toast.show({
           title: "ocrun profiles",
-          message: notice.message,
+          message,
           variant: "warning",
         });
       }

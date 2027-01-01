@@ -57,11 +57,16 @@ pub(crate) fn status_outputs(config: &Config, details: &StatusDetails<'_>) -> (V
         .live
         .and_then(|live| live["activeFailover"].as_str())
         .filter(|value| !value.is_empty());
+    let live_bypass = details
+        .live
+        .and_then(|live| live.get("directBypass"))
+        .and_then(|rules| serde_json::from_value::<Vec<String>>(rules.clone()).ok());
+    let bypass = live_bypass.as_deref().unwrap_or(&config.direct_bypass);
     let mut data = json!({
         "backend": config.backend.to_string(),
         "activeFailover": active_failover,
         "failoverOrder": config.failover_order,
-        "directBypass": config.direct_bypass,
+        "directBypass": bypass,
         "routing": config.routing,
         "routeScope": scope,
         "activeProxy": if config.backend == Backend::Proxy { ProxySpec::parse(&config.proxy_active).ok().map(|spec| spec.redacted()) } else { None },
@@ -169,10 +174,21 @@ pub(crate) fn status_outputs(config: &Config, details: &StatusDetails<'_>) -> (V
             format_failover_order(&config.failover_order)
         ));
     }
-    if !config.direct_bypass.is_empty() {
+    let format_rules = |rules: &[String]| {
+        if rules.is_empty() {
+            "none".to_owned()
+        } else {
+            rules.join(", ")
+        }
+    };
+    if !bypass.is_empty() || bypass != config.direct_bypass {
+        text.push_str(&format!("direct bypass: {}\n", format_rules(bypass)));
+    }
+    if bypass != config.direct_bypass {
+        data["directBypassPending"] = json!(config.direct_bypass);
         text.push_str(&format!(
-            "direct bypass: {}\n",
-            config.direct_bypass.join(", ")
+            "direct bypass (pending): {}\n",
+            format_rules(&config.direct_bypass)
         ));
     }
     if config.backend == Backend::Proxy {

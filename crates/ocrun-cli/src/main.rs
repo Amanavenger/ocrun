@@ -160,6 +160,26 @@ pub(crate) fn print_rotation_result_with_failover(
     }
 }
 
+fn print_profile_sync_report(report: &RemoteSyncReport) -> Result<(), String> {
+    println!(
+        "profile sync ({}@{}): {} updated, {} unchanged, {} failed ({} mapped, {} cached)",
+        report.repo,
+        report.git_ref,
+        report.updated,
+        report.unchanged,
+        report.failed,
+        report.mappings,
+        report.cached
+    );
+    if report.failed > 0 {
+        if !report.last_error.is_empty() {
+            println!("last error: {}", report.last_error);
+        }
+        return Err(format!("profile sync incomplete: {} failed", report.failed));
+    }
+    Ok(())
+}
+
 fn main() {
     if let Err(err) = execute(Cli::parse()) {
         eprintln!("ocrun: {err}");
@@ -546,23 +566,7 @@ fn execute(cli: Cli) -> Result<(), String> {
                     Ok(())
                 }
             },
-            ProfileCommand::Sync => {
-                let report = sync_remote_profiles(&base)?;
-                println!(
-                    "profile sync ({}@{}): {} updated, {} unchanged, {} failed ({} mapped, {} cached)",
-                    report.repo,
-                    report.git_ref,
-                    report.updated,
-                    report.unchanged,
-                    report.failed,
-                    report.mappings,
-                    report.cached
-                );
-                if report.failed > 0 && !report.last_error.is_empty() {
-                    println!("last error: {}", report.last_error);
-                }
-                Ok(())
-            }
+            ProfileCommand::Sync => print_profile_sync_report(&sync_remote_profiles(&base)?),
         },
         Commands::Tor {
             port,

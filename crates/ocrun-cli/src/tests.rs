@@ -4406,6 +4406,19 @@ fn profile_remote_sync_manifest_etag_update_error_and_precedence() {
         "\"file-v2\""
     );
 
+    // A valid index with a failed file still produces a report, but the CLI must fail.
+    print_profile_sync_report(&r3).unwrap();
+    pin_remote_profile(&base, "missing", "missing.md").unwrap();
+    let mut failed =
+        sync_remote_profiles_with_endpoints(&base, &endpoints, Duration::from_secs(5), false)
+            .unwrap();
+    assert_eq!((failed.unchanged, failed.failed), (1, 1));
+    assert!(failed.last_error.contains("HTTP 404"));
+    assert!(print_profile_sync_report(&failed).is_err());
+    failed.last_error.clear();
+    assert!(print_profile_sync_report(&failed).is_err());
+    unpin_remote_profile(&base, "missing").unwrap();
+
     // 4. 500 error on index keeps existing cached file intact and records lastError.
     {
         let mut map = routes.lock().unwrap();
@@ -4806,6 +4819,9 @@ fn direct_bypass_config_cli_status_and_live_ctl_hot_update() {
         );
         assert_eq!(data["routeScope"], "all");
         assert!(text.contains("route scope: all\n"));
+        assert_eq!(data["directBypass"], json!(reloaded.direct_bypass));
+        assert!(data.get("directBypassPending").is_none());
+        assert!(!text.contains("direct bypass (pending)"));
         assert!(
             push_live_policy(
                 &base,
@@ -4824,6 +4840,22 @@ fn direct_bypass_config_cli_status_and_live_ctl_hot_update() {
 
         let status = ctl_request(&socket, json!({"method":"status"})).unwrap();
         assert_eq!(status["directBypass"], json!([".new.sh", "api.new.sh"]));
+        let with_live = |saved: &Config, live: &Value| {
+            status_outputs(
+                saved,
+                &StatusDetails {
+                    live: Some(live),
+                    ..details
+                },
+            )
+        };
+        let (data, text) = with_live(&reloaded, &status);
+        assert_eq!(data["directBypass"], status["directBypass"]);
+        assert_eq!(data["directBypassPending"], json!(reloaded.direct_bypass));
+        assert!(text.contains("direct bypass: .new.sh, api.new.sh\ndirect bypass (pending): .bypassed.sh, api.exact.sh\n"));
+        let (data, text) = with_live(&Config::default(), &status);
+        assert_eq!(data["directBypassPending"], json!([]));
+        assert!(text.contains("direct bypass (pending): none\n"));
 
         assert!(push_live_bypass_with_timeout(&base, &["bad:443".into()], CTL_TIMEOUT).is_err());
         assert_eq!(gateway.direct_bypass(), vec![".new.sh", "api.new.sh"]);
@@ -4833,6 +4865,18 @@ fn direct_bypass_config_cli_status_and_live_ctl_hot_update() {
             LiveBypassSync::Applied
         );
         assert!(gateway.direct_bypass().is_empty());
+
+        // Status follows the gateway even when the control thread's snapshot differs.
+        gateway.set_direct_bypass(vec!["actual.example".into()]);
+        let status = ctl_request(&socket, json!({"method":"status"})).unwrap();
+        assert_eq!(status["directBypass"], json!(["actual.example"]));
+        gateway.set_direct_bypass(vec![]);
+        let status = ctl_request(&socket, json!({"method":"status"})).unwrap();
+        let (data, text) = with_live(&reloaded, &status);
+        assert_eq!(data["directBypass"], json!([]));
+        assert!(text.contains(
+            "direct bypass: none\ndirect bypass (pending): .bypassed.sh, api.exact.sh\n"
+        ));
 
         stop.store(true, Ordering::Release);
         let _ = std::os::unix::net::UnixStream::connect(&socket);

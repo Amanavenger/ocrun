@@ -275,7 +275,8 @@ pub(crate) fn start_control_with_listener(
                                     .unwrap_or(false)
                             });
                         let probe_routed = gateway.as_ref().is_some_and(|g| probe_routed(&live_config, g));
-                        json!({"ok":true,"backend":live_config.backend.to_string(),"routing":live_config.routing,"routeScope":live_config.route_scope,"probeRouted":probe_routed,"generation":gateway.as_ref().map_or(0, |g| g.generation()),"connections":gateway.as_ref().map_or(0, |g| g.connection_count()),"oldConnections":gateway.as_ref().map_or(0, |g| g.old_connection_count()),"port":gateway.as_ref().map(|g| g.port()),"usqueAlive":usque_alive,"sshAlive":ssh_alive,"wireproxyAlive":wireproxy_alive,"activeFailover":active_failover,"autoRotate":auto_rotate,"directBypass":live_config.direct_bypass})
+                        let bypass = gateway.as_ref().map_or_else(|| live_config.direct_bypass.clone(), |g| g.direct_bypass());
+                        json!({"ok":true,"backend":live_config.backend.to_string(),"routing":live_config.routing,"routeScope":live_config.route_scope,"probeRouted":probe_routed,"generation":gateway.as_ref().map_or(0, |g| g.generation()),"connections":gateway.as_ref().map_or(0, |g| g.connection_count()),"oldConnections":gateway.as_ref().map_or(0, |g| g.old_connection_count()),"port":gateway.as_ref().map(|g| g.port()),"usqueAlive":usque_alive,"sshAlive":ssh_alive,"wireproxyAlive":wireproxy_alive,"activeFailover":active_failover,"autoRotate":auto_rotate,"directBypass":bypass})
                     },
                     "set_scope" => match serde_json::from_value::<RouteScope>(request["routeScope"].clone()) {
                         Ok(scope) => {

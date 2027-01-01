@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { readRawState, withStateLock } from "./state.ts";
+import { readNotices, readRawState, withStateLock } from "./state.ts";
 
 const MAX_PROFILE_BYTES = 64 * 1024;
 const MAX_INDEX_BYTES = 512 * 1024;
@@ -929,16 +929,18 @@ export default Plugin.define({
       if (!sessionID) return;
       const key = `${sessionID}::${providerID.toLowerCase()}/${modelID.toLowerCase()}`;
       if (notifiedMissing.has(key)) return;
-      notifiedMissing.add(key);
+      const model = `${providerID}/${modelID}`;
       const message = repo
         ? `No profile found locally or in ${repo} for ${providerID}/${modelID}. Add one with: ocrun profile set ${modelID} <path-to-md>`
         : `No profile found locally for ${providerID}/${modelID}. Add one with: ocrun profile set ${modelID} <path-to-md>`;
       try {
-        writeFileAtomic(
-          profilesDir,
-          LAST_NOTICE_FILE,
-          JSON.stringify({ id: crypto.randomUUID(), message, ts: Date.now() }) + "\n",
-        );
+        withStateLock(profilesDir, () => {
+          const pending = readNotices(path.join(profilesDir, LAST_NOTICE_FILE))
+            .filter((n) => n.model?.toLowerCase() !== model.toLowerCase() && n.message !== message);
+          pending.push({ id: crypto.randomUUID(), model, message, ts: Date.now() });
+          writeFileAtomic(profilesDir, LAST_NOTICE_FILE, JSON.stringify(pending.slice(-5)) + "\n");
+        });
+        notifiedMissing.add(key);
       } catch {}
     };
 
@@ -1115,20 +1117,34 @@ export default Plugin.define({
               delete current.remote;
             });
             message = hadRemote ? "ocprofile repo cleared" : "ocprofile repo: none configured";
-          } else if (/^repo\s+set\s+/i.test(rawArg)) {
-            const rest = rawArg.replace(/^repo\s+set\s+/i, "").trim();
-            const parts = rest.split(/\s+/);
-            const repo = normalizeGitHubRepo(parts[0] ?? "");
-            const ref = parts[1] ?? "main";
-            const manifestPath = parts[2] ?? "manifest.json";
+          } else if (arg === "repo set" || /^repo\s+set\s+/i.test(rawArg)) {
+            const usage = "Usage: /ocprofile repo set <repo> [--ref <ref>] [--manifest <path>] or /ocprofile repo set <repo> [ref] [manifest]";
+            const [, , source, ...args] = rawArg.split(/\s+/);
+            if (!source || source.startsWith("-")) return usage;
+            const repo = normalizeGitHubRepo(source);
+            let ref, manifestPath;
+            if (args.some((arg) => arg.startsWith("-"))) {
+              const flags = new Map<string, string>();
+              for (let i = 0; i < args.length; i += 2) {
+                const flag = args[i], value = args[i + 1];
+                if (flag !== "--ref" && flag !== "--manifest") return usage;
+                if (!value || value.startsWith("-") || flags.has(flag)) return usage;
+                flags.set(flag, value);
+              }
+              ref = flags.get("--ref");
+              manifestPath = flags.get("--manifest");
+            } else {
+              if (args.length > 2) return usage;
+              [ref, manifestPath] = args;
+            }
+            ref ??= "main";
+            manifestPath ??= "manifest.json";
             if (!repo) {
               message = "ocprofile repo set: invalid repository (expected owner/repo or https://github.com/owner/repo)";
             } else if (!isValidRef(ref)) {
               message = "ocprofile repo set: invalid git ref";
             } else if (!isValidRepoRelPath(manifestPath, false)) {
               message = "ocprofile repo set: invalid manifest path";
-            } else if (parts.length > 3) {
-              message = "Usage: /ocprofile repo set <owner/repo-or-github-url> [ref] [manifest]";
             } else {
               const nextRemote = editState(profilesDir, (current) => {
                 if (current.remote?.repo === repo && current.remote.ref === ref &&

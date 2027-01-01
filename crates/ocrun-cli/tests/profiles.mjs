@@ -16,7 +16,7 @@ const server = await load(source("index.ts")
   "\nexport { parseManifestMappings, parseTreeMappings, readState, fetchRemoteFile, remoteLocalName, refreshRemoteIndex };");
 const tui = await load(source("tui.tsx").split("export default")[0]
   .replace(/^import .* from "(?:@opencode\/plugin\/tui|solid-js)";$/gm, "") +
-  "\nexport { toggleStateAtomic };");
+  "\nexport { toggleStateAtomic, consumeNotices };");
 
 function fixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ocrun-ts-"));
@@ -37,17 +37,74 @@ function fixture(t) {
 }
 
 async function plugin() {
-  let command, context;
+  let command, context, reply;
   await server.default.setup({
-    session: { hook(_, callback) { context = callback; }, synthetic() {} },
+    session: { hook(_, callback) { context = callback; }, synthetic({ text }) { reply = text; } },
     command: { transform(cb) { cb({ add(spec) { command = spec.execute; } }); } },
   });
-  return { command, async inject(id) {
+  return { command, async run(text) {
+    await command({ prompt: { text } });
+    return reply;
+  }, async inject(id, sessionID) {
     const system = [];
-    await context({ model: { providerID: "p", id }, system });
+    await context({ model: { providerID: "p", id }, sessionID, system });
     return system.map(item => item.text);
   } };
 }
+
+test("repo set accepts flags in either order and positional arguments, rejecting malformed options before sync", async (t) => {
+  const { read, file } = fixture(t);
+  const { run } = await plugin();
+  const requests = [];
+  globalThis.fetch = async (url) => {
+    requests.push(url);
+    return new Response('{"x":"x.md"}');
+  };
+  for (const [args, ref, manifest] of [
+    ["", "main", "manifest.json"],
+    ["v1 index.json", "v1", "index.json"],
+    ["--ref feature/A", "feature/A", "manifest.json"],
+    ["--manifest sub/index.json", "main", "sub/index.json"],
+    ["--ref v2 --manifest x.json", "v2", "x.json"],
+    ["--manifest y.json --ref v3", "v3", "y.json"],
+  ]) {
+    assert.match(await run(`repo set a/b ${args}`), /repo saved/);
+    assert.equal(read().remote.ref, ref);
+    assert.equal(read().remote.manifestPath, manifest);
+    assert.equal(requests.pop(), `https://raw.githubusercontent.com/a/b/${ref}/${manifest}`);
+  }
+  const before = fs.readFileSync(file, "utf8");
+  for (const args of ["", "--ref", "--manifest", "--ref --manifest x", "--bad x",
+    "--ref x --ref y", "--manifest a --manifest b", "main --ref x", "a b c"]) {
+    assert.match(await run(args ? `repo set a/b ${args}` : "repo set"), /Usage: .*--ref .*--manifest/);
+  }
+  assert.match(await run("repo set a/b --manifest ../bad"), /invalid manifest/);
+  assert.equal(fs.readFileSync(file, "utf8"), before);
+  assert.deepEqual(requests, []);
+});
+
+test("missing models share one bounded toast, drain once and accept legacy notices", async (t) => {
+  const { dir, save } = fixture(t);
+  save({ enabled: true });
+  const { inject } = await plugin();
+  const file = path.join(dir, ".last-notice.json");
+  const since = Date.now() - 5000;
+  for (const id of ["a", "b", "c", "d", "e", "f", "f"]) await inject(id, "s");
+  await inject("f", "another");
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")).map(n => n.model),
+    ["p/b", "p/c", "p/d", "p/e", "p/f"]);
+  assert.match(tui.consumeNotices(dir, since), /Missing profiles: p\/b, p\/c, p\/d, p\/e, p\/f\n/);
+  await inject("b", "s");
+  assert.equal(tui.consumeNotices(dir, since), null);
+  assert.ok(!fs.existsSync(file));
+  const legacy = { id: "old", message: "legacy notice", ts: Date.now() };
+  fs.writeFileSync(file, JSON.stringify(legacy));
+  assert.equal(tui.consumeNotices(dir, since), legacy.message);
+  fs.writeFileSync(file, JSON.stringify(legacy));
+  await inject("g", "s");
+  assert.match(tui.consumeNotices(dir, since), /^legacy notice\nNo profile found locally for p\/g/);
+  assert.equal(tui.consumeNotices(dir, since), null);
+});
 
 test("server commands and TUI toggles distinguish missing, malformed, and unreadable state", async (t) => {
   const { dir, file } = fixture(t);

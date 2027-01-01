@@ -50,6 +50,21 @@ export function withStateLock<T>(dir: string, edit: () => T): T {
   }
 }
 
+type Notice = { id: string; message: string; ts: number; model?: string };
+
+// Both callers hold the state lock. Older plugins wrote a single object.
+export function readNotices(file: string): Notice[] {
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+    return (Array.isArray(raw) ? raw : [raw]).slice(-5).filter((n) =>
+      typeof n?.id === "string" && n.id && typeof n.message === "string" && n.message &&
+      (n.model === undefined || typeof n.model === "string"));
+  } catch (err: any) {
+    if (err?.code === "ENOENT" || err instanceof SyntaxError) return [];
+    throw err;
+  }
+}
+
 function record(value: unknown): value is Record<string, any> {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
